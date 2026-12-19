@@ -6,7 +6,7 @@
  */
 import { SubscriptionError } from '../utils/subscription-error';
 import { UnsupportedNativeNodeError } from './proxy';
-import { normalizeCertificateFingerprint } from './tls';
+import { clashEchConfig, normalizeCertificateFingerprint } from './tls';
 import { nativePolicyKeys, nativePolicyParameters } from './parameters';
 
 export const clashNativeProxyToLink = (proxy: Record<string, unknown>, index: number): string => {
@@ -23,7 +23,7 @@ export const clashNativeProxyToLink = (proxy: Record<string, unknown>, index: nu
     && proxy['name-cert-verify'] !== proxy['server-cert-verify-name']) fail('证书校验名称别名不一致。');
   const allowed = new Set(['name', 'type', 'server', 'port', 'udp', 'password']);
   nativePolicyKeys.forEach(key => allowed.add(key));
-  if (protocol !== 'ss') ['tls', 'sni', 'servername', 'skip-cert-verify', 'alpn', 'client-fingerprint', 'fingerprint', 'name-cert-verify', 'server-cert-verify-name', 'client-cert']
+  if (protocol !== 'ss') ['tls', 'sni', 'servername', 'skip-cert-verify', 'alpn', 'client-fingerprint', 'fingerprint', 'name-cert-verify', 'server-cert-verify-name', 'client-cert', 'ech-opts', 'ech-config']
     .forEach(key => allowed.add(key));
   const protocolKeys: Record<string, string[]> = {
     ss: ['cipher', 'plugin', 'plugin-opts'], vmess: ['uuid', 'network', 'ws-opts', 'cipher', 'alterId'],
@@ -54,6 +54,8 @@ export const clashNativeProxyToLink = (proxy: Record<string, unknown>, index: nu
   if (bool(proxy['skip-cert-verify'])) add('insecure', '1');
   if (Array.isArray(alpn)) add('alpn', alpn.join(','));
   add('fp', proxy['client-fingerprint']);
+  const ech = clashEchConfig(proxy);
+  add('ech-config', ech);
   // Clash fingerprint is a certificate digest, not a client TLS fingerprint.
   const fingerprint = proxy.fingerprint ? normalizeCertificateFingerprint(proxy.fingerprint) : undefined;
   add('pinSHA256', fingerprint);
@@ -72,7 +74,7 @@ export const clashNativeProxyToLink = (proxy: Record<string, unknown>, index: nu
       v: '2', ps: str(proxy.name), add: server, port, id: str(proxy.uuid), aid: proxy.alterId ?? 0,
       scy: str(proxy.cipher) || 'auto', net: network, type: 'none', tls: bool(proxy.tls) ? 'tls' : '',
       sni, alpn: Array.isArray(alpn) ? alpn.join(',') : '', host: str(host), path: str(ws.path),
-      allowInsecure: bool(proxy['skip-cert-verify']), fp: str(proxy['client-fingerprint']),
+      allowInsecure: bool(proxy['skip-cert-verify']), fp: str(proxy['client-fingerprint']), 'ech-config': ech,
       pcs: fingerprint, vcn: str(proxy['name-cert-verify'] ?? proxy['server-cert-verify-name']),
       ...nativePolicyParameters(proxy), ...(proxy['client-cert'] ? { 'client-cert': proxy['client-cert'] } : {}),
     };

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Desktop preload API, runtime state and bundled renderer controls.
- * [OUTPUT]: Source editing, previews, runtime selection, per-node AnyTLS TLS/reuse and operation feedback.
+ * [OUTPUT]: Unified node diagnostics, quality controls and runtime settings.
  * [POS]: Renderer interaction layer; never downloads subscriptions or writes profiles directly.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -12,7 +12,7 @@ const pageMeta = {
   diagnostics: ['节点诊断', '按当前运行引擎测试节点连通性'],
   'policy-groups': ['策略组', '选择要加入 VLESS 节点的 Surge 策略组'],
   sources: ['来源与节点', '逐项管理并验证订阅和直接节点'],
-  schedule: ['定时任务', '配置 macOS 后台自动同步'],
+  schedule: ['定时任务', '管理后台同步和节点优选'],
   history: ['历史与恢复', '查看结果、日志并恢复 Surge 配置'],
   settings: ['设置', '配置路径与生成选项'],
 };
@@ -68,7 +68,12 @@ let toastTimer;
 let previewPlan;
 let nextAction = 'preview';
 const defaultSourceOptions = () => ({ enabled: true, include: '', exclude: '', skipUnsupported: false });
-const copySourceOptions = (config) => config.subscriptionUrls.map((_, index) => ({ ...defaultSourceOptions(), ...config.subscriptionOptions?.[index] }));
+const sourceProtocols = [['vless', 'VLESS'], ['anytls', 'AnyTLS'], ['ss', 'SS'], ['vmess', 'VMess'], ['trojan', 'Trojan'], ['hysteria2', 'Hysteria2'], ['tuic', 'TUIC']];
+const copySourceOptions = (config) => config.subscriptionUrls.map((_, index) => {
+  const options = { ...defaultSourceOptions(), ...config.subscriptionOptions?.[index] };
+  if (options.protocols) options.protocols = [...options.protocols];
+  return options;
+});
 let sourceDraft = { subscriptionUrls: [], subscriptionNames: [], subscriptionOptions: [], vlessNodes: [] };
 let secretsVisible = false;
 let sourcesDirty = false;
@@ -78,6 +83,8 @@ const diagnosticResults = new Map();
 const diagnosticSelected = new Map();
 let diagnosticRunning = false;
 let diagnosticStopRequested = false;
+let qualityRunning = false;
+let qualityDirty = false;
 let engineDraftMode = 'external';
 let onboardingDraftMode;
 let engineOnboardingVisible = false;
@@ -336,6 +343,7 @@ const applyInteractionLocks = () => {
   $('#clean-old-backups').disabled = busy || state.backups.length <= 1;
   if ($('#policy-group-options')) updatePolicyGroupSummary();
   renderDiagnostics();
+  renderQualityControls();
   renderEngineOnboarding();
 };
 
@@ -404,18 +412,17 @@ const renderDiagnostics = () => {
   $('#node-diagnostics').classList.toggle('hidden', !state.runtimeModeConfirmed);
   $('#diagnostics-nav').classList.toggle('hidden', !state.runtimeModeConfirmed);
   const labels = {
-    external: ['sing-box External 节点诊断', '测试本机 External listener 到目标的 TCP/UDP 链路。'],
-    mihomo: ['Mihomo 节点诊断', '测试本机 Mihomo listener 到目标的 TCP/UDP 链路。'],
-    'surge-native': ['Surge 原生节点诊断', '通过 Surge 测试当前策略的 HTTP 与 UDP 连通性。旧版 Surge 不支持 UDP 测试时会单独提示。'],
+    external: 'sing-box External 节点诊断',
+    mihomo: 'Mihomo 节点诊断',
+    'surge-native': 'Surge 原生节点诊断',
   };
-  const [title, subtitle] = labels[state.config.runtimeMode] || ['节点连通诊断', '测试当前运行引擎到目标的链路。'];
-  $('#diagnostic-title').textContent = title;
-  $('#diagnostic-subtitle').textContent = subtitle;
+  $('#diagnostic-title').textContent = labels[state.config.runtimeMode] || '节点诊断';
+  $('#diagnostic-subtitle').textContent = '一次测延迟、下载和 UDP。锁定的节点会保留在优选候选组。';
   for (const [port, name] of diagnosticSelected) if (!nodes.some(node => node.port === port && node.name === name)) diagnosticSelected.delete(port);
   for (const [port, result] of diagnosticResults) if (!nodes.some(node => node.port === port && node.name === result.name)) diagnosticResults.delete(port);
   $('#diagnostic-empty').classList.toggle('hidden', nodes.length > 0);
   $('#diagnose-node').disabled = busy || !state.runtimeModeConfirmed || diagnosticSelected.size === 0;
-  $('#diagnose-node span').textContent = `检测所选${diagnosticSelected.size ? ` (${diagnosticSelected.size})` : ''}`;
+  $('#diagnose-node span').textContent = `测速所选${diagnosticSelected.size ? ` (${diagnosticSelected.size})` : ''}`;
   $('#diagnostic-search').disabled = diagnosticRunning;
   $('#diagnostic-select-all').disabled = busy || nodes.length === 0;
   $('#diagnostic-clear').disabled = busy || diagnosticSelected.size === 0;
@@ -424,6 +431,8 @@ const renderDiagnostics = () => {
   const query = $('#diagnostic-search').value.trim().toLocaleLowerCase();
   const visible = nodes.filter(node => node.name.toLocaleLowerCase().includes(query));
   const focusedPort = document.activeElement?.dataset.diagnosticPort;
+  const focusedLock = document.activeElement?.dataset.nodeLock;
+  const locks = new Map((state.quality?.lockableNodes ?? []).map(node => [node.name, node]));
   const expanded = new Set($$('#diagnostic-list details[open]').map(details => details.closest('[data-diagnostic-row]').dataset.diagnosticRow));
   const formatLatencyMs = (value) => {
     const numeric = Number(value);
@@ -435,10 +444,25 @@ const renderDiagnostics = () => {
   const outcomeClass = part => !part || part.skipped ? '' : part.success ? 'status-success' : 'status-warning';
   $('#diagnostic-list').innerHTML = visible.map(node => {
     const result = diagnosticResults.get(node.port);
-    const detail = result?.error || (result ? `${formatDate(result.testedAt)}\nTCP: ${result.tcp.detail} · ${result.tcp.target}\nUDP: ${result.udp.detail} · ${result.udp.target}` : '');
-    return `<div class="diagnostic-node-row" data-diagnostic-row="${node.port}"><label><input type="checkbox" data-diagnostic-port="${node.port}" data-diagnostic-policy="${escapeHtml(node.policy || '')}" ${diagnosticSelected.has(node.port) ? 'checked' : ''} ${busy ? 'disabled' : ''} /><span>${escapeHtml(node.name)}</span></label><span class="diagnostic-outcome ${result?.error ? 'status-warning' : outcomeClass(result?.tcp)}">${escapeHtml(result?.error ? '检测失败' : summary(result?.tcp, 'TCP'))}</span><span class="diagnostic-outcome ${outcomeClass(result?.udp)}">${escapeHtml(summary(result?.udp, 'UDP'))}</span>${detail ? `<details ${expanded.has(String(node.port)) ? 'open' : ''}><summary>检测详情</summary><p>${escapeHtml(detail)}</p></details>` : ''}</div>`;
+    const download = result?.download;
+    const speed = download?.status === 'passed' ? `${download.mbps.toFixed(1)} Mbps`
+      : download?.status === 'failed' ? '下载失败' : download?.status === 'skipped' ? '测速不可用' : '下载未测';
+    const speedClass = download?.status === 'passed' ? 'status-success' : download?.status === 'failed' ? 'status-warning' : '';
+    const lock = locks.get(node.name);
+    const lockButton = lock ? `<button type="button" class="mini-button diagnostic-lock" data-node-lock="${escapeHtml(lock.id)}"
+      aria-pressed="${Boolean(lock.locked)}" title="${lock.locked ? '解除优选保护' : '保留此节点在优选候选组'}" ${busy ? 'disabled' : ''}>${lock.locked ? '解锁' : '锁定'}</button>` : '';
+    const detail = result?.error || (result ? `${formatDate(result.testedAt)}\n延迟：${result.tcp.detail} · ${result.tcp.target}\n下载：${download?.detail || '未测'}\nUDP：${result.udp.detail} · ${result.udp.target}` : '');
+    return `<div class="diagnostic-node-row" data-diagnostic-row="${node.port}">
+      <label><input type="checkbox" data-diagnostic-port="${node.port}" ${diagnosticSelected.has(node.port) ? 'checked' : ''} ${busy ? 'disabled' : ''} /><span>${escapeHtml(node.name)}</span></label>
+      <span class="diagnostic-outcome ${result?.error ? 'status-warning' : outcomeClass(result?.tcp)}">${escapeHtml(result?.error ? '检测失败' : summary(result?.tcp, '延迟'))}</span>
+      <span class="diagnostic-outcome ${speedClass}">${escapeHtml(speed)}</span>
+      <span class="diagnostic-outcome ${outcomeClass(result?.udp)}">${escapeHtml(summary(result?.udp, 'UDP'))}</span>
+      <span class="diagnostic-lock-cell">${lockButton}</span>
+      ${detail ? `<details ${expanded.has(String(node.port)) ? 'open' : ''}><summary>检测详情</summary><p>${escapeHtml(detail)}</p></details>` : ''}
+    </div>`;
   }).join('') || (nodes.length ? '<p class="form-meta">没有匹配的节点。</p>' : '');
   if (focusedPort) $(`[data-diagnostic-port="${focusedPort}"]`)?.focus({ preventScroll: true });
+  if (focusedLock) $$('[data-node-lock]').find(button => button.dataset.nodeLock === focusedLock)?.focus({ preventScroll: true });
 };
 
 const renderTrafficFlow = () => {
@@ -799,6 +823,12 @@ const sourceDescription = (value, kind) => {
   }
 };
 
+const renderSourceProtocols = (index, options) => {
+  const native = state.config.runtimeMode === 'surge-native';
+  if (!native) return '<p class="form-meta">当前引擎仅导入 VLESS；原生模式的协议选择会保留。</p>';
+  return `<fieldset class="source-protocols" data-source-protocols="${index}"><legend>导入协议</legend><div class="source-protocol-actions"><button type="button" class="text-button" data-protocol-preset="vless" data-source-index="${index}">仅 VLESS</button><button type="button" class="text-button" data-protocol-preset="all" data-source-index="${index}">全部协议</button></div><div class="source-protocol-choices">${sourceProtocols.map(([type, label]) => `<label><input type="checkbox" data-source-protocol="${type}" data-source-index="${index}" ${options.protocols === undefined || options.protocols.includes(type) ? 'checked' : ''} /><span>${label}</span><small data-protocol-count="${type}">待识别</small></label>`).join('')}</div><p class="form-meta" data-protocol-summary="${index}">未获取订阅内容，保存后预览识别协议。</p></fieldset>`;
+};
+
 const renderSourceList = (container, values, kind, names = []) => {
   if (values.length === 0) {
     container.innerHTML = `<button type="button" class="source-empty" data-source-add="${kind}"><i data-lucide="plus-circle"></i><strong>${kind === 'subscription' ? '添加第一个订阅' : '添加直接节点'}</strong><span>${kind === 'subscription' ? '支持 HTTP、HTTPS 和 data 地址' : state.config.runtimeMode === 'surge-native' ? '粘贴 VLESS、AnyTLS、SS 等分享链接' : '粘贴一个完整的 vless:// 地址'}</span></button>`;
@@ -813,7 +843,7 @@ const renderSourceList = (container, values, kind, names = []) => {
       if (kind === 'subscription') {
         const fallbackName = sourceDescription(value, kind);
         const options = sourceDraft.subscriptionOptions[index] ?? defaultSourceOptions();
-        return `<div class="source-row subscription-source-row" data-subscription-row="${index}"><label class="source-enabled"><input type="checkbox" data-source-option="enabled" data-source-index="${index}" ${options.enabled ? 'checked' : ''} aria-label="启用订阅 ${index + 1}" /><span>启用</span></label><div class="source-fields"><label><span>自定义名称</span><input class="source-name-input" data-source-name data-source-index="${index}" type="text" value="${escapeHtml(names[index] || '')}" placeholder="${escapeHtml(fallbackName)}" spellcheck="false" /></label><label><span>订阅地址</span><input class="source-url-input${secretsVisible ? '' : ' masked'}" data-source-input="subscription" data-source-index="${index}" name="${inputName}" type="text" value="${escapeHtml(value)}" placeholder="${placeholder}" spellcheck="false" /></label><details class="source-filter-options" ${options.include || options.exclude || options.skipUnsupported ? 'open' : ''}><summary>筛选与兼容</summary><div class="source-filter-fields"><label><span>名称包含</span><input type="text" data-source-option="include" data-source-index="${index}" value="${escapeHtml(options.include)}" placeholder="例如：香港" /></label><label><span>名称排除</span><input type="text" data-source-option="exclude" data-source-index="${index}" value="${escapeHtml(options.exclude)}" placeholder="例如：实验" /></label></div><p class="form-meta">按文字匹配，不区分大小写；排除优先。</p><label class="source-skip"><input type="checkbox" data-source-option="skipUnsupported" data-source-index="${index}" ${options.skipUnsupported ? 'checked' : ''} /><span>跳过不支持的节点，并显示原因</span></label><p class="source-filter-preview form-meta" data-source-filter-preview="${index}" role="status">保存后预览更新，查看导入结果。</p></details></div><button type="button" class="icon-button source-remove" data-source-remove="${kind}" data-source-index="${index}" title="移除订阅"><i data-lucide="x"></i></button></div>`;
+        return `<div class="source-row subscription-source-row" data-subscription-row="${index}"><label class="source-enabled"><input type="checkbox" data-source-option="enabled" data-source-index="${index}" ${options.enabled ? 'checked' : ''} aria-label="启用订阅 ${index + 1}" /><span>启用</span></label><div class="source-fields"><label><span>自定义名称</span><input class="source-name-input" data-source-name data-source-index="${index}" type="text" value="${escapeHtml(names[index] || '')}" placeholder="${escapeHtml(fallbackName)}" spellcheck="false" /></label><label><span>订阅地址</span><input class="source-url-input${secretsVisible ? '' : ' masked'}" data-source-input="subscription" data-source-index="${index}" name="${inputName}" type="text" value="${escapeHtml(value)}" placeholder="${placeholder}" spellcheck="false" /></label>${renderSourceProtocols(index, options)}<details class="source-filter-options" ${options.include || options.exclude || options.skipUnsupported ? 'open' : ''}><summary>筛选与兼容</summary><div class="source-filter-fields"><label><span>名称包含</span><input type="text" data-source-option="include" data-source-index="${index}" value="${escapeHtml(options.include)}" placeholder="例如：香港" /></label><label><span>名称排除</span><input type="text" data-source-option="exclude" data-source-index="${index}" value="${escapeHtml(options.exclude)}" placeholder="例如：实验" /></label></div><p class="form-meta">按文字匹配，不区分大小写；排除优先。</p><label class="source-skip"><input type="checkbox" data-source-option="skipUnsupported" data-source-index="${index}" ${options.skipUnsupported ? 'checked' : ''} /><span>跳过不支持的节点，并显示原因</span></label></details><p class="source-filter-preview form-meta" data-source-filter-preview="${index}" role="status">保存后预览更新，查看导入结果。</p></div><button type="button" class="icon-button source-remove" data-source-remove="${kind}" data-source-index="${index}" title="移除订阅"><i data-lucide="x"></i></button></div>`;
       }
       return `<div class="source-row"><span class="source-row-icon"><i data-lucide="${icon}"></i></span><label><span>${escapeHtml(sourceDescription(value, kind))}</span><input class="source-row-input${secretsVisible ? '' : ' masked'}" data-source-input="${kind}" data-source-index="${index}" name="${inputName}" type="text" value="${escapeHtml(value)}" placeholder="${placeholder}" spellcheck="false" /></label><button type="button" class="icon-button source-remove" data-source-remove="${kind}" data-source-index="${index}" title="移除"><i data-lucide="x"></i></button></div>`;
     })
@@ -832,7 +862,7 @@ const renderSources = () => {
   const native = state.config.runtimeMode === 'surge-native';
   $('#direct-node-title').textContent = native ? '直接代理节点' : '直接 VLESS 节点';
   $('#source-protocol-hint').textContent = native
-    ? 'Surge 原生支持 VLESS、AnyTLS、SS、VMess、Trojan、Hysteria2、TUIC。无法转换的节点会显示兼容提示。'
+    ? '每个订阅可选择导入协议；仅需 VLESS 时点击「仅 VLESS」。'
     : '当前外部内核模式提取 VLESS 节点；混合订阅中的其他协议会显示未导入提示。';
   $('#subscription-statuses').innerHTML = (state.subscriptionStatuses || []).map((status, index) => {
     if (!status || sourcesDirty) return '';
@@ -842,7 +872,7 @@ const renderSources = () => {
       ? `更新失败，使用 ${formatDate(status.lastSuccessAt)} 的缓存（${status.count} 个节点）。${status.detail || ''}`
       : status.state === 'failed' ? `更新失败，无可用缓存。${status.detail || ''}`
       : `${status.count} 个节点 · 更新于 ${formatDate(status.lastSuccessAt)}`;
-    const filters = status.filteredCount ? ` · 筛除 ${status.filteredCount} 个` : '';
+    const filters = `${status.protocolFilteredCount ? ` · 协议排除 ${status.protocolFilteredCount} 个` : ''}${status.filteredCount ? ` · 名称筛除 ${status.filteredCount} 个` : ''}`;
     const skipped = status.skippedCount ? `<details class="status-warning"><summary>跳过 ${status.skippedCount} 个不支持的节点</summary><ul>${(status.skippedReasons || []).map(reason => `<li>${escapeHtml(reason)}</li>`).join('')}</ul></details>` : '';
     const notices = status.notices?.length ? `<details class="status-warning"><summary>兼容提示（${status.notices.length}）</summary><ul>${status.notices.map(message => `<li>${escapeHtml(message)}</li>`).join('')}</ul></details>` : '';
     return `<p class="${status.state === 'fresh' ? '' : 'status-warning'}"><strong>${escapeHtml(name)}</strong> ${escapeHtml(description + filters)}</p>${skipped}${notices}`;
@@ -864,8 +894,19 @@ const previewSourceFilters = async (index) => {
   try {
     const result = await api.previewSourceFilters({ subscriptionUrl: sourceDraft.subscriptionUrls[index]?.trim() ?? '', options });
     if (!output.isConnected || sourceFilterRequests.get(index) !== request) return;
+    const panel = $(`[data-source-protocols="${index}"]`);
+    if (panel) {
+      panel.querySelectorAll('[data-protocol-count]').forEach(el => {
+        el.textContent = result.available ? `${result.protocolCounts?.[el.dataset.protocolCount] ?? 0} 个` : '待识别';
+      });
+      const summary = panel.querySelector('[data-protocol-summary]');
+      summary.textContent = options.protocols?.length === 0
+        ? '未选择协议，此订阅不导入节点。'
+        : result.available ? `上次识别 ${result.total} 个节点，勾选需要导入的协议。` : '未获取订阅内容，保存后预览识别协议。';
+    }
     output.textContent = result.available && result.skipped && !options.skipUnsupported
       ? '上次缓存跳过了不支持的节点；当前为严格模式，请预览更新重新获取。'
+      : result.requiresRefresh ? '新增协议尚无完整缓存，保存后预览更新，重新获取节点。'
       : result.available
       ? `按上次成功内容：匹配 ${result.matched} / ${result.total} 个节点${result.skipped ? `，跳过 ${result.skipped} 个不兼容节点` : ''}。保存后预览更新以确认。`
       : '暂无可用缓存，保存后预览更新，查看导入结果。';
@@ -930,6 +971,63 @@ const renderSchedule = () => {
   $('#schedule-next-run').textContent = nextScheduleText(schedule);
   $('#scheduler-log').textContent = state.schedulerLog.trim() || '暂无日志';
   updateScheduleFields();
+};
+
+const renderQualityControls = () => {
+  const quality = state?.quality;
+  if (!quality) return;
+  const available = state.runtimeModeConfirmed;
+  $('#quality-form').classList.toggle('hidden', !available);
+  $('#quality-fields').disabled = busy || quality.enabled;
+  $('#quality-preview').disabled = busy || !quality.runnable || !available;
+  $('#quality-preview span').textContent = quality.enabled ? '立即检测' : '运行预览';
+  $('#quality-enable').classList.toggle('hidden', !quality.canEnable || quality.enabled);
+  $('#quality-enable').disabled = busy || qualityDirty || !state.config.autoReload;
+  $('#quality-view-results').classList.toggle('hidden', !quality.testedAt);
+  $('#quality-pause').classList.toggle('hidden', !quality.enabled);
+  $('#quality-pause').disabled = busy;
+  $('#quality-stop').classList.toggle('hidden', !qualityRunning);
+  $('#quality-stop').disabled = !qualityRunning;
+  $('#quality-status').textContent = quality.enabled ? '后台已启用' : '未启用';
+  $('#quality-status').title = quality.nextCheckAt ? `下轮最早 ${new Date(quality.nextCheckAt).toLocaleString()}` : '';
+};
+
+const renderQuality = () => {
+  const quality = state?.quality;
+  if (!quality) return;
+  qualityDirty = false;
+  const { settings, nodes, issue } = quality;
+  const lockedNames = new Set((quality.lockableNodes ?? []).filter(node => node.locked).map(node => node.name));
+  $('#quality-probe-hours').value = settings.probeHours;
+  $('#quality-speed-hours').value = settings.speedHours;
+  $('#quality-minimum').value = settings.minimumMbps;
+  $('#quality-worker').value = settings.workerOrigin || '';
+  $('#quality-sources').innerHTML = quality.sources.map(source =>
+    `<label class="checkbox-row"><input type="checkbox" value="${escapeHtml(source.id)}" ${settings.sources.includes(source.id) ? 'checked' : ''} /><span>${escapeHtml(source.name)}</span></label>`).join('');
+  const reviewed = nodes.filter(node => node.record);
+  const excluded = reviewed.filter(node => node.excluded).length;
+  const recovered = reviewed.filter(node => node.record.recovered).length;
+  const protectedCount = reviewed.filter(node => node.protectedBy.length).length;
+  const summary = quality.testedAt
+    ? `${new Date(quality.testedAt).toLocaleString()} · ${quality.enabled ? '已移出' : '拟移出'} ${excluded} · 恢复 ${recovered} · 保底 ${protectedCount}`
+    : '先运行预览，确认结果后可启用。';
+  $('#quality-message').textContent = issue || (!quality.runnable ? '同步当前配置后可以开始。'
+    : !state.config.autoReload && !quality.enabled ? '可先预览。启用后台优选前，请在设置中开启 Surge 自动重载。' : summary);
+  $('#quality-results').classList.toggle('hidden', !quality.testedAt);
+  $('#quality-results-summary').textContent = summary;
+  const resultRow = (node) => {
+    const { record, protectedBy } = node;
+    const outcome = lockedNames.has(node.name) ? '已锁定'
+      : protectedBy.length ? `保底 · ${protectedBy.join('、')}`
+      : node.excluded ? `${quality.enabled ? '已移出' : '拟移出'} · ${record.excluded === 'offline' ? '连续不可达' : '连续低速'}`
+        : record.recovered ? '恢复达标' : !record.reachable ? '不可达 · 观察中' : record.slow ? '低于门槛 · 观察中' : '保留';
+    const latency = record.latencyMs === undefined ? '未连通' : `${Math.round(record.latencyMs)} ms`;
+    const speed = record.mbps === undefined ? '暂无样本' : `${record.mbps.toFixed(1)} Mbps`;
+    const speedTitle = record.speedTestedAt ? `上次测速 ${new Date(record.speedTestedAt).toLocaleString()}` : '';
+    return `<div class="quality-result-row" role="row"><span role="cell">${escapeHtml(node.name)}</span><span role="cell">${escapeHtml(latency)}</span><span role="cell" title="${escapeHtml(speedTitle)}">${escapeHtml(speed)}</span><span role="cell" class="${node.excluded || protectedBy.length ? 'status-warning' : ''}">${escapeHtml(outcome)}</span></div>`;
+  };
+  $('#quality-result-list').innerHTML = reviewed.length ? `<div role="table" aria-label="节点优选结果"><div class="quality-result-row quality-result-head" role="row"><span role="columnheader">节点</span><span role="columnheader">探活</span><span role="columnheader">下载</span><span role="columnheader">结果</span></div>${reviewed.map(resultRow).join('')}</div>` : '';
+  renderQualityControls();
 };
 
 const renderActivityList = (container, entries, compact = false) => {
@@ -1365,6 +1463,7 @@ const renderAll = () => {
   renderOverview();
   renderSources();
   renderSchedule();
+  renderQuality();
   renderHistory();
   renderSettings();
   renderEngineOnboarding();
@@ -1863,6 +1962,15 @@ const syncSourceDraftFromDom = () => {
     sourceDraft.subscriptionOptions[index] ??= defaultSourceOptions();
     sourceDraft.subscriptionOptions[index][input.dataset.sourceOption] = input.type === 'checkbox' ? input.checked : input.value;
   });
+  $$('[data-source-protocols]').forEach(panel => {
+    const index = Number(panel.dataset.sourceProtocols);
+    const selected = [...panel.querySelectorAll('[data-source-protocol]:checked')].map(input => input.dataset.sourceProtocol);
+    sourceDraft.subscriptionOptions[index] ??= defaultSourceOptions();
+    // Preserve implicit all-protocol behavior until the user changes the selection.
+    if (sourceDraft.subscriptionOptions[index].protocols !== undefined || selected.length !== sourceProtocols.length) {
+      sourceDraft.subscriptionOptions[index].protocols = selected;
+    }
+  });
   $$('[data-source-input="subscription"]').forEach((input) => {
     sourceDraft.subscriptionUrls[Number(input.dataset.sourceIndex)] = input.value;
   });
@@ -2001,6 +2109,72 @@ $('#schedule-form').addEventListener('submit', async (event) => {
   }
 });
 
+const runQualityAction = async (command) => {
+  if (busy) return;
+  qualityRunning = command.action === 'preview';
+  const bar = $('#quality-progress');
+  bar.classList.toggle('hidden', !qualityRunning);
+  bar.removeAttribute('value');
+  setBusy(true, qualityRunning ? '正在检测节点质量' : '正在更新优选设置', false);
+  $('#quality-message').textContent = qualityRunning ? '正在校验 Surge 配置…' : '正在更新候选名单…';
+  try {
+    const quality = await api.runQuality(command);
+    if (quality) state.quality = quality;
+    renderQuality();
+    if (command.action === 'enable') showToast('后台优选已启用。');
+    if (command.action === 'pause') showToast('优选已暂停，候选名单已恢复。');
+  } catch (error) {
+    const message = (error.message || String(error)).replace(/^Error invoking remote method '[^']+': Error: /, '');
+    await loadState(false);
+    $('#quality-message').textContent = message;
+  } finally {
+    qualityRunning = false;
+    bar.classList.add('hidden');
+    setBusy(false);
+  }
+};
+
+api.onQualityProgress?.(({ phase, complete, total }) => {
+  if (!qualityRunning) return;
+  const bar = $('#quality-progress');
+  bar.max = total || 1;
+  bar.value = complete;
+  $('#quality-message').textContent = `${phase === 'probe' ? '正在探活' : '正在下载测速'} ${complete} / ${total}`;
+});
+
+$('#quality-form').addEventListener('input', () => {
+  qualityDirty = true;
+  if (state.quality?.testedAt) $('#quality-message').textContent = '设置已修改，请重新运行预览。';
+  renderQualityControls();
+});
+$('#quality-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const settings = state.quality.enabled ? undefined : {
+    probeHours: Number($('#quality-probe-hours').value),
+    speedHours: Number($('#quality-speed-hours').value),
+    minimumMbps: Number($('#quality-minimum').value),
+    workerOrigin: $('#quality-worker').value.trim(),
+    sources: $$('#quality-sources input:checked').map(source => source.value),
+  };
+  void runQualityAction({ action: 'preview', settings });
+});
+$('#quality-stop').addEventListener('click', () => api.stopQuality());
+$('#quality-enable').addEventListener('click', async () => {
+  if (!state.quality?.canEnable || qualityDirty || busy) return;
+  const accepted = await api.confirm({ title: '启用自动优选', message: '允许后台任务更新 Bridge 候选名单？',
+    detail: 'Surge 运行时会定期检测，连续两次异常后移出，恢复后自动加回。' });
+  if (accepted) await runQualityAction({ action: 'enable' });
+});
+$('#quality-pause').addEventListener('click', () => runQualityAction({ action: 'pause' }));
+$('#quality-view-results').addEventListener('click', () => {
+  $('#diagnostics-nav').click();
+  requestAnimationFrame(() => $('#quality-results').scrollIntoView({ block: 'start' }));
+});
+$('#quality-open-settings').addEventListener('click', () => {
+  switchView('schedule');
+  $('#quality-form').scrollIntoView({ block: 'start' });
+});
+
 $('#disable-schedule').addEventListener('click', async () => {
   setBusy(true, '正在停用定时任务');
   try {
@@ -2095,6 +2269,23 @@ $('#diagnostic-list').addEventListener('change', (event) => {
   if (input.checked && node) diagnosticSelected.set(port, node.name); else diagnosticSelected.delete(port);
   renderDiagnostics();
 });
+$('#diagnostic-list').addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-node-lock]');
+  if (!button || busy) return;
+  const id = button.dataset.nodeLock;
+  const locked = button.getAttribute('aria-pressed') !== 'true';
+  setBusy(true, locked ? '正在锁定节点' : '正在解锁节点', false);
+  try {
+    state.quality = await api.setQualityLock({ id, locked });
+    if (!qualityDirty) renderQuality();
+    showToast(locked ? '节点已锁定，优选时保留。' : '节点已解锁，恢复自动筛选。');
+  } catch (error) {
+    showToast((error.message || String(error)).replace(/^Error invoking remote method '[^']+': Error: /, ''), true);
+  } finally {
+    setBusy(false);
+    $$('[data-node-lock]').find(control => control.dataset.nodeLock === id)?.focus({ preventScroll: true });
+  }
+});
 $('#diagnostic-stop').addEventListener('click', () => {
   diagnosticStopRequested = true;
   $('#diagnostic-progress').textContent = '当前节点检测结束后停止。';
@@ -2108,6 +2299,7 @@ $('#diagnose-node').addEventListener('click', async () => {
   diagnosticStopRequested = false;
   let completed = 0;
   let tcpPassed = 0;
+  let downloadsPassed = 0;
   setBusy(true, '正在批量检测节点', false);
   renderDiagnostics();
   try {
@@ -2115,9 +2307,10 @@ $('#diagnose-node').addEventListener('click', async () => {
       if (diagnosticStopRequested) break;
       $('#diagnostic-progress').textContent = `正在检测 ${completed + 1} / ${nodes.length}：${node.name}`;
       try {
-    const result = await api.diagnoseNode({ port: node.port, name: node.name, policy: node.policy });
+        const result = await api.diagnoseNode({ port: node.port, name: node.name });
         diagnosticResults.set(node.port, { ...result, name: node.name });
         if (result.tcp.success) tcpPassed++;
+        if (result.download?.status === 'passed') downloadsPassed++;
       } catch (error) {
         diagnosticResults.set(node.port, { name: node.name, error: error.message || '检测失败，请刷新后重试。' });
       }
@@ -2128,7 +2321,7 @@ $('#diagnose-node').addEventListener('click', async () => {
     diagnosticRunning = false;
     setBusy(false);
     renderDiagnostics();
-    $('#diagnostic-progress').textContent = `${diagnosticStopRequested ? '已停止' : '检测完成'} · ${completed} / ${nodes.length} 个 · TCP 通过 ${tcpPassed} 个`;
+    $('#diagnostic-progress').textContent = `${diagnosticStopRequested ? '已停止' : '检测完成'} · ${completed} / ${nodes.length} 个 · 连通 ${tcpPassed} 个 · 下载成功 ${downloadsPassed} 个`;
   }
 });
 
@@ -2514,6 +2707,20 @@ $('#confirm-engine-choice').addEventListener('click', async () => {
 });
 
 document.addEventListener('click', async (event) => {
+  const preset = event.target.closest('[data-protocol-preset]');
+  if (preset) {
+    const index = Number(preset.dataset.sourceIndex);
+    sourceDraft.subscriptionOptions[index] ??= defaultSourceOptions();
+    if (preset.dataset.protocolPreset === 'all') delete sourceDraft.subscriptionOptions[index].protocols;
+    else sourceDraft.subscriptionOptions[index].protocols = ['vless'];
+    $$(`[data-source-protocol][data-source-index="${index}"]`).forEach(input => {
+      input.checked = preset.dataset.protocolPreset === 'all' || input.dataset.sourceProtocol === 'vless';
+    });
+    sourcesDirty = true;
+    renderSourceMeta();
+    void previewSourceFilters(index);
+    return;
+  }
   const wizardSourceRemove = event.target.closest('[data-wizard-source-remove]');
   if (wizardSourceRemove) {
     syncWizardSourcesFromDom();
@@ -2560,6 +2767,14 @@ document.addEventListener('click', async (event) => {
 });
 
 document.addEventListener('input', (event) => {
+  const protocolInput = event.target.closest('[data-source-protocol]');
+  if (protocolInput) {
+    syncSourceDraftFromDom();
+    sourcesDirty = true;
+    renderSourceMeta();
+    void previewSourceFilters(Number(protocolInput.dataset.sourceIndex));
+    return;
+  }
   const optionInput = event.target.closest('[data-source-option]');
   if (optionInput) {
     const index = Number(optionInput.dataset.sourceIndex);

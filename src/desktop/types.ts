@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 核心配置、内核状态与桌面任务结果。
- * [OUTPUT]: 桌面 IPC 契约及不含凭据的 AnyTLS 来源 TLS 名称和复用状态。
+ * [OUTPUT]: 桌面 IPC 契约、订阅协议统计、节点优选和 AnyTLS TLS 状态。
  * [POS]: 主进程与 preload、渲染器之间的数据边界。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -10,6 +10,7 @@ import type { MihomoVersionStatus } from '../mihomo/dependencies';
 import type { MihomoServiceStatus } from '../mihomo/launch-agent';
 import type { InstallProgressEvent } from '../install-progress';
 import type { SubscriptionStatus } from '../utils/subscription-cache';
+import type { DiagnosticDownload, getQualityView, QualityCommand, QualityProgress } from './quality-run';
 
 export type DesktopAction = 'doctor' | 'preview' | 'sync' | 'rebuild' | 'restore' | 'clean';
 
@@ -136,6 +137,7 @@ export type DesktopState = {
   nodeCount: number;
   subscriptionStatuses: Array<SubscriptionStatus | undefined>;
   diagnosticNodes: Array<{ name: string; port: number; policy?: string }>;
+  quality: Awaited<ReturnType<typeof getQualityView>>;
   anytlsNodes: Array<{ name: string; server: string; port: number; sourceSni: string; sourceCertificateVerifyName: string; sourceReuse: boolean }>;
   backups: BackupView[];
   history: ActivityEntry[];
@@ -196,14 +198,22 @@ export type ActionResult = {
 export type DesktopApi = {
   getVersion: () => Promise<string>;
   getState: () => Promise<DesktopState>;
+  runQuality: (command: QualityCommand) => Promise<DesktopState['quality'] | undefined>;
+  setQualityLock: (input: { id: string; locked: boolean }) => Promise<DesktopState['quality']>;
+  stopQuality: () => Promise<void>;
+  onQualityProgress: (listener: (event: QualityProgress) => void) => () => void;
   diagnoseNode: (input: { port: number; name: string; policy?: string }) => Promise<{
     testedAt: string;
     tcp: { success: boolean; skipped?: boolean; stage: string; detail: string; latencyMs: number; target: string };
     udp: { success: boolean; skipped?: boolean; stage: string; detail: string; latencyMs: number; target: string };
+    download: DiagnosticDownload;
   }>;
   inspectPolicyGroups: (input: { surgeConfigPath: string; policyGroupName: string }) => Promise<PolicyGroupView[]>;
   saveSources: (input: { subscriptionUrls: string[]; subscriptionNames?: string[]; subscriptionOptions?: SubscriptionOptions[]; vlessNodes: string[] }) => Promise<DesktopState>;
-  previewSourceFilters: (input: { subscriptionUrl: string; options: SubscriptionOptions }) => Promise<{ available: boolean; total: number; matched: number; skipped: number }>;
+  previewSourceFilters: (input: { subscriptionUrl: string; options: SubscriptionOptions }) => Promise<{
+    available: boolean; total: number; matched: number; skipped: number;
+    protocolCounts: Record<string, number>; requiresRefresh: boolean;
+  }>;
   saveSettings: (input: DesktopConfigView) => Promise<DesktopState>;
   runAction: (action: DesktopAction) => Promise<ActionResult>;
   repairCheck: (check: RepairableCheck) => Promise<ActionResult>;

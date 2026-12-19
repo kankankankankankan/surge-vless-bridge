@@ -45,7 +45,7 @@ for (const [type, link] of examples) {
     if (type === 'anytls') {
       assert.match(line, /password=synthetic-secret/);
       assert.match(line, /reuse=false/);
-      assert.match(notices.join('\n'), /TLS 指纹/);
+      assert.equal(node.parameters['client-fingerprint'], 'apple-26');
       assert.doesNotMatch(line, /fp=|safari/);
     }
     if (type === 'vmess') assert.match(line, /vmess-aead=true/);
@@ -115,7 +115,7 @@ test('native Clash adapters preserve supported fields and reject unmapped plugin
     assert.equal(nodes[3].parameters['skip-cert-verify'], 'true');
     assert.equal(nodes[4].parameters['salamander-password'], 'padding');
   }
-  assert.throws(() => parseSubscriptionNodes(JSON.stringify({ proxies: [{ ...proxies[3], 'ech-opts': { enabled: true } }] }), { native: true }), /未映射/);
+  assert.throws(() => parseSubscriptionNodes(JSON.stringify({ proxies: [{ ...proxies[3], 'ech-opts': { enable: true } }] }), { native: true }), /需要显式 ech-config/);
 });
 
 test('native import reports unsupported protocols and opt-in skipped fields with safe diagnostics', () => {

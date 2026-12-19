@@ -38,7 +38,12 @@ test('native diagnostics use the verified managed policy and reject missing node
     actualPolicy = policy;
     return { testedAt: '', tcp: {}, udp: {} };
   });
-  await service.diagnoseNode({ port: -1, name: 'Managed', policy: 'Unmanaged' });
+  t.mock.method(require('../dist/desktop/quality-run.js'), 'measureNodeDownload', async (_config, name) => {
+    assert.equal(name, 'Managed');
+    return { status: 'passed', mbps: 18.5 };
+  });
+  const result = await service.diagnoseNode({ port: -1, name: 'Managed', policy: 'Unmanaged' });
+  assert.deepEqual([result.tcp, result.udp, result.download.mbps], [{}, {}, 18.5]);
   assert.equal(actualPolicy, 'Managed');
   await assert.rejects(service.diagnoseNode(null), /节点已变化/);
 });

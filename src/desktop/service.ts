@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Renderer commands, bridge configuration and runtime-specific conversion services.
- * [OUTPUT]: Validated actions, source status, credential-free AnyTLS TLS/reuse settings and scheduler data.
+ * [OUTPUT]: Validated actions, combined diagnostics, node locks and scheduler data.
  * [POS]: Desktop IPC service; routes native multi-protocol and VLESS backend operations.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -51,11 +51,12 @@ import { diagnoseMihomoNode } from '../mihomo/probe';
 import { findSurgeCli } from '../utils/surge-cli';
 import { diagnoseNativeNode } from './native-probe';
 import { pruneSubscriptionCache, readSubscriptionCache, readSubscriptionStatuses } from '../utils/subscription-cache';
-import { filterSubscriptionNodes, normalizeSubscriptionOptions, subscriptionOptionsForUrl } from '../utils/subscription-options';
+import { filterSubscriptionNodes, normalizeSubscriptionOptions, subscriptionCacheCoversProtocols, subscriptionOptionsForUrl, subscriptionProtocolCounts } from '../utils/subscription-options';
 import { withBridgeOperation, withDirectoryLock } from '../utils/operation-lock';
 import type { InstallProgressEvent, InstallProgressReporter } from '../install-progress';
-import { LAUNCH_AGENT_LABEL, LaunchAgentScheduler } from './scheduler';
+import { DEFAULT_SCHEDULE, LAUNCH_AGENT_LABEL, LaunchAgentScheduler, QUALITY_AGENT_LABEL } from './scheduler';
 import { clearHistory, readHistory, readLogTail, recordActivity } from './storage';
+import { getQualityView, measureNodeDownload, runQualityRound, setQualityApproval, setQualityLock, type QualityCommand, type QualityProgress } from './quality-run';
 import type {
   ActionResult,
   ActivityEntry,
@@ -145,6 +146,8 @@ export class DesktopService {
   readonly historyPath: string;
   readonly schedulerLogPath: string;
   readonly scheduler: LaunchAgentScheduler;
+  private readonly qualityScheduler: LaunchAgentScheduler;
+  private qualityAbort?: AbortController;
   private readonly dependencies: DesktopServiceDependencies;
   private operationRunning = false;
   private latestSingBoxCache?: { version: string; expiresAt: number };
@@ -174,6 +177,12 @@ export class DesktopService {
       configPath,
       executablePath,
       scheduledEntryPath,
+    });
+    this.qualityScheduler = new LaunchAgentScheduler({
+      metadataPath: join(this.stateDir, 'quality-schedule.json'),
+      launchAgentPath: join(homedir(), 'Library', 'LaunchAgents', `${QUALITY_AGENT_LABEL}.plist`),
+      logPath: join(this.stateDir, 'quality.log'),
+      configPath, executablePath, scheduledEntryPath, task: 'quality',
     });
     this.dependencies = { ...defaultDependencies, ...dependencies };
     this.reportInstallProgress = onInstallProgress;
@@ -237,13 +246,17 @@ export class DesktopService {
   async previewSourceFilters(input: { subscriptionUrl: string; options: SubscriptionOptions }) {
     const { config } = await this.loadConfig();
     const cache = await readSubscriptionCache(config, input.subscriptionUrl.trim());
-    if (!cache?.lastSuccessAt) return { available: false, total: 0, matched: 0, skipped: 0 };
-    const options = normalizeSubscriptionOptions(input.options);
+    if (!cache?.lastSuccessAt) return { available: false, total: 0, matched: 0, skipped: 0, protocolCounts: {}, requiresRefresh: false };
+    const savedOptions = normalizeSubscriptionOptions(input.options);
+    const options = config.runtimeMode === 'surge-native' ? savedOptions : { ...savedOptions, protocols: undefined };
+    const protocolCounts = cache.protocolCounts ?? subscriptionProtocolCounts(cache.nodes);
     return {
       available: true,
-      total: cache.sourceCount ?? cache.nodes.length,
+      total: cache.protocolCounts ? Object.values(protocolCounts).reduce((sum, count) => sum + count, 0) : cache.sourceCount ?? cache.nodes.length,
       matched: !options.skipUnsupported && cache.skippedCount ? 0 : filterSubscriptionNodes(cache.nodes, options).length,
       skipped: cache.skippedCount ?? 0,
+      protocolCounts,
+      requiresRefresh: !subscriptionCacheCoversProtocols(cache.protocols, options, config.runtimeMode),
     };
   }
 
@@ -565,6 +578,7 @@ export class DesktopService {
       subscriptionStatuses,
       diagnosticNodes,
       anytlsNodes,
+      quality,
     ] = await Promise.all([
       this.singBoxStatus(loaded.config.singBoxBinary),
       this.mihomoStatus(loaded.config.mihomo.binary),
@@ -588,6 +602,7 @@ export class DesktopService {
       readSubscriptionStatuses(loaded.config, [loaded.config.subscriptionUrl, ...(loaded.config.subscriptionUrls ?? [])].filter((value): value is string => Boolean(value))),
       this.listDiagnosticNodes(loaded.config),
       this.listAnyTlsNodes(loaded.config),
+      getQualityView(loaded.config),
     ]);
 
     return {
@@ -647,6 +662,7 @@ export class DesktopService {
       subscriptionStatuses,
       diagnosticNodes,
       anytlsNodes,
+      quality,
       backups: backups.slice(0, 20),
       history,
       schedule,
@@ -880,15 +896,58 @@ export class DesktopService {
         const nodes = await this.listDiagnosticNodes(config);
         const node = nodes.find(entry => entry.port === input.port && entry.name === input.name);
         if (!input || !node) throw new Error('节点已变化，请刷新后重试。');
-        if (config.runtimeMode !== 'surge-native') {
-          return diagnoseMihomoNode({ port: input.port, udpEnabled: config.udpRelay, udpTarget: config.udpTestTarget });
-        }
         const policy = node.policy || node.name;
-        const cli = await findSurgeCli();
-        if (!cli) throw new Error('未找到 Surge CLI，无法测试原生策略。');
-        return diagnoseNativeNode({ cli, policy, cwd: dirname(config.surgeConfigPath) });
+        // An External listener can be cold until Surge sends its first request.
+        const externalDownload = config.runtimeMode === 'external' ? await measureNodeDownload(config, policy) : undefined;
+        const result = config.runtimeMode !== 'surge-native'
+          ? await diagnoseMihomoNode({ port: node.port, udpEnabled: config.udpRelay, udpTarget: config.udpTestTarget })
+          : await this.diagnoseNativePolicy(config, policy);
+        const download = externalDownload ?? await measureNodeDownload(config, policy);
+        return { ...result, download };
       });
     } finally { this.operationRunning = false; }
+  }
+
+  private async diagnoseNativePolicy(config: CliConfig, policy: string) {
+    const cli = await findSurgeCli();
+    if (!cli) throw new Error('未找到 Surge CLI，无法测试原生策略。');
+    return diagnoseNativeNode({ cli, policy, cwd: dirname(config.surgeConfigPath) });
+  }
+
+  async runQuality(input: QualityCommand, progress: (event: QualityProgress) => void) {
+    if (this.operationRunning) throw new Error('已有一个任务正在执行。');
+    this.operationRunning = true;
+    try {
+      const { config } = await this.loadConfig();
+      assertRuntimeModeConfirmed(config);
+      if (input?.action === 'preview') {
+        this.qualityAbort = new AbortController();
+        return await runQualityRound(config, { settings: input.settings, signal: this.qualityAbort.signal, progress });
+      }
+      if (input?.action !== 'enable' && input?.action !== 'pause') throw new Error('无效的节点优选操作。');
+      return await setQualityApproval(config, input.action === 'enable', enabled => enabled
+        ? this.qualityScheduler.save({ ...DEFAULT_SCHEDULE, enabled: true, intervalHours: 1 })
+        : this.qualityScheduler.disable());
+    } finally {
+      this.qualityAbort = undefined;
+      this.operationRunning = false;
+    }
+  }
+
+  async setQualityLock(input: { id: string; locked: boolean }) {
+    if (this.operationRunning) throw new Error('已有一个任务正在执行。');
+    this.operationRunning = true;
+    try {
+      const { config } = await this.loadConfig();
+      assertRuntimeModeConfirmed(config);
+      return await setQualityLock(config, input?.id, input?.locked);
+    } finally {
+      this.operationRunning = false;
+    }
+  }
+
+  stopQuality() {
+    this.qualityAbort?.abort();
   }
 
   async installMihomo(method: MihomoInstallMethod): Promise<ActionResult> {

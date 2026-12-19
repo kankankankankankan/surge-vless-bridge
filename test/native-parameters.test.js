@@ -13,7 +13,7 @@ const { parseVlessNode } = require('../dist/utils/parse-vless-node.js');
 const { nativeXhttpParameters } = require('../dist/native/xhttp.js');
 const { nativePolicyParameters } = require('../dist/native/parameters.js');
 const { buildNativeVlessProxyLine, syncNativeSurgeToSurge } = require('../dist/surge.js');
-const { validateSurgeProfile } = require('../dist/utils/surge-cli.js');
+const { findSurgeCli, supportsSurge613Tls, validateSurgeProfile } = require('../dist/utils/surge-cli.js');
 const { makeConfig } = require('./helpers.js');
 const digest = 'ab'.repeat(32);
 const uuid = '00000000-0000-4000-8000-000000000001';
@@ -34,6 +34,20 @@ test('Hysteria2 accepts matching ports/mport and preserves TLS and hopping; reje
     assert.doesNotMatch(error.message, /PUBLIC_KEY_NOT_A_CERTIFICATE|SYNTHETIC_SECRET/);
     return true;
   });
+});
+
+test('Hysteria2 uses the first hopping port when a provider encodes the URI port as zero', () => {
+  const node = parseNativeProxy(
+    'hy2://SYNTHETIC_SECRET@hy2.example:0?mport=60000-65530&hop-interval=30&sni=cert.example#PortZero',
+    0,
+  );
+  assert.equal(node.server_port, 60000);
+  assert.equal(node.parameters['port-hopping'], '60000-65530');
+  assert.equal(node.parameters['port-hopping-interval'], '30');
+  assert.throws(
+    () => parseNativeProxy('hy2://SYNTHETIC_SECRET@hy2.example:0?sni=cert.example#MissingRange', 0),
+    /服务器或端口/,
+  );
 });
 
 test('native TLS retains independent verification name, certificate pin and ALPN across protocols', () => {
@@ -114,23 +128,92 @@ test('XHTTP extra maps documented fields and rejects unknown or unsupported sett
   await validateSurgeProfile(`[Proxy]\n${singleLine}\n[Rule]\nFINAL,XHTTP\n`, config.surgeConfigPath);
 });
 
-test('VLESS Reality sample structure retains Vision/SNI/key/short-id and reports the fixed native fingerprint', async t => {
+test('VLESS Reality retains Vision/SNI/key/short-id and gates fingerprint mapping by Surge version', async t => {
   const notices = [];
   const record = { name: 'Reality', type: 'vless', server: 'node.example', port: 443, uuid, udp: true, tls: true,
     'skip-cert-verify': false, flow: 'xtls-rprx-vision', 'client-fingerprint': 'ios', servername: 'www.example.com',
     'reality-opts': { 'public-key': 'A'.repeat(43), 'short-id': '3206e665' } };
-  const [link] = parseSubscriptionNodes(JSON.stringify({ proxies: [record] }), { native: true, onNotice: value => notices.push(value) });
+  const link = linkFor(record);
   const node = parseVlessNode(link, 0);
-  const line = buildNativeVlessProxyLine({ nodeName: 'Reality', outbound: node, config: {} });
+  const input = { nodeName: 'Reality', outbound: node, config: {}, sourceParameters: new URL(link).searchParams };
+  const line = buildNativeVlessProxyLine({ ...input, onNotice: value => notices.push(value) });
   assert.match(line, /flow=xtls-rprx-vision/);
   assert.match(line, /reality-short-id=3206e665/);
   assert.match(line, /sni=www\.example\.com/);
   assert.doesNotMatch(line, /ios|skip-cert-verify/);
   assert.match(notices.join(' '), /TLS 指纹/);
+  assert.match(buildNativeVlessProxyLine({ ...input, supportsSurge613: true }), /client-fingerprint=apple-26/);
   const { root, config } = await makeConfig('reality-sample-structure');
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   await validateSurgeProfile(`[Proxy]\n${line}\n[Proxy Group]\nProxy = select, Reality\n[Rule]\nFINAL,Proxy\n`, config.surgeConfigPath);
   assert.throws(() => buildNativeVlessProxyLine({ nodeName: 'BadSNI', outbound: { ...node, tls: { ...node.tls, server_name: 'www\\.example.com' } }, config: {} }), /SNI/);
+});
+
+// A syntactically valid ECHConfigList with a synthetic X25519 public key and .example names.
+const echContent = Buffer.concat([
+  Buffer.from('0100200020', 'hex'), Buffer.alloc(32, 7), Buffer.from('0004000100010010', 'hex'),
+  Buffer.from('front.example'), Buffer.from('0000', 'hex'),
+]);
+echContent[44] = 'front.example'.length;
+const echHeader = Buffer.alloc(6);
+echHeader.writeUInt16BE(echContent.length + 4);
+echHeader.writeUInt16BE(0xfe0d, 2);
+echHeader.writeUInt16BE(echContent.length, 4);
+const ech = Buffer.concat([echHeader, echContent]).toString('base64');
+const pqv = Buffer.alloc(1952, 17).toString('base64url');
+
+test('6.13 native sync preserves ECH, Reality signatures, fingerprint aliases, and explicit ALPN', async t => {
+  if (!await supportsSurge613Tls(await findSurgeCli())) return t.skip('Surge Mac 6.13+ is required for offline syntax verification');
+  const { root, config } = await makeConfig('native-613');
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const anytls = { type: 'anytls', name: 'AnyTLS ECH', server: 'tls.example', port: 443, password: 'fixture-only',
+    'client-fingerprint': 'HelloChrome_120', 'ech-opts': { enable: true, config: ech } };
+  const reality = { type: 'vless', name: 'Reality PQ', server: 'tls.example', port: 443, uuid, tls: true, sni: 'tls.example',
+    'client-fingerprint': 'ios', 'reality-opts': { 'public-key': Buffer.alloc(32, 9).toString('base64url'), 'short-id': '01', 'mldsa65-verify': pqv } };
+  const uri = new URL(`vless://${uuid}@tls.example:443?security=tls&fp=firefox&alpn=h2#Explicit`);
+  uri.searchParams.set('ech-config', ech);
+  const quic = { ...hy2, name: 'QUIC ECH', 'client-fingerprint': 'chrome', 'ech-config': ech };
+  const vmess = { ...anytls, type: 'vmess', name: 'VMess ECH', uuid, tls: true };
+  config.runtimeMode = 'surge-native';
+  config.vlessNodes = [uri.toString(), linkFor(anytls), linkFor(reality), linkFor(quic), linkFor(vmess)];
+  const original = await fs.readFile(config.surgeConfigPath, 'utf8');
+  const preview = await syncNativeSurgeToSurge(config, { dryRun: true });
+  assert.equal(preview.count, 5);
+  assert.equal(await fs.readFile(config.surgeConfigPath, 'utf8'), original);
+  await syncNativeSurgeToSurge(config);
+  const profile = await fs.readFile(config.surgeConfigPath, 'utf8');
+  assert.match(profile, /^Explicit = .*alpn=h2.*client-fingerprint=auto/m);
+  assert.match(profile, /^AnyTLS ECH = .*ech-config=.*client-fingerprint=chromium-155/m);
+  assert.match(profile, /^VMess ECH = .*ech-config=.*client-fingerprint=chromium-155/m);
+  assert.match(profile, /^Reality PQ = .*reality-mldsa65-verify=.*client-fingerprint=apple-26/m);
+  assert.match(profile, /^QUIC ECH = .*ech-config=/m);
+  assert.doesNotMatch(profile, /^QUIC ECH = .*client-fingerprint=/m);
+});
+
+test('ECH and Reality signature parameters fail on older Surge and invalid combinations are rejected', async t => {
+  const { root } = await makeConfig('native-old-version');
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const fakeCli = `${root}/surge-cli`;
+  await fs.writeFile(fakeCli, '#!/bin/sh\nprintf "Surge 6.12.0 (12900)\\n"\n', { mode: 0o700 });
+  assert.equal(await supportsSurge613Tls(fakeCli), false);
+  const link = new URL(`vless://${uuid}@tls.example:443?security=tls&fp=safari#Plain`);
+  const build = (modern = false) => buildNativeVlessProxyLine({ nodeName: 'Plain', outbound: parseVlessNode(link.toString(), 0),
+    config: {}, sourceParameters: link.searchParams, supportsSurge613: modern });
+  assert.match(build(), /alpn=http\/1\.1/);
+  assert.doesNotMatch(build(true), /alpn=/);
+  assert.match(build(true), /client-fingerprint=apple-26/);
+  link.searchParams.set('ech-config', ech);
+  assert.throws(() => build(), /ech-config 需要 Surge Mac 6\.13/);
+  link.searchParams.set('security', 'reality');
+  link.searchParams.set('pbk', 'A'.repeat(43));
+  assert.throws(() => build(true), /不能与 Reality 同用/);
+  link.searchParams.delete('ech-config');
+  link.searchParams.set('pqv', pqv);
+  assert.throws(() => build(), /reality-mldsa65-verify 需要 Surge Mac 6\.13/);
+  link.searchParams.set('pqv', 'AAAA');
+  assert.throws(() => build(true), /1952 字节/);
+  const node = parseNativeProxy(linkFor({ ...hy2, 'ech-config': ech }), 0);
+  assert.throws(() => buildNativeProxyLine('HY2', node, false, true), /ech-config 需要 Surge Mac 6\.13/);
 });
 
 test('new AnyTLS TLS, Hysteria2 aliases and XHTTP parameters pass installed Surge syntax check', async t => {

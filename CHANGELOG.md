@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+## [1.8.12] - 2026-12-11
+
+- Fix native Hysteria2 and TUIC imports when a provider encodes a port-hopping URI with port `0`.
+- Use the first port in `mport` or `ports` for the Surge policy so one malformed endpoint does not abort the subscription.
+- Match privacy-redacted values in Surge's effective profile when validating nodes for download tests.
+
+## [1.8.11] - 2026-12-11
+
+- Run latency, download and UDP diagnostics in one action.
+- Lock or unlock nodes to control automatic candidate exclusion.
+
+## [1.8.10] - 2026-12-10
+
+- Add scheduled node quality checks with download limits, per-source participation, preview and automatic candidate recovery.
+- Support an optional HTTPS speed-test Worker with a byte count in the request path.
+
+## [1.8.9] - 2026-12-10
+
+### Added
+
+- Map subscription TLS fingerprints, static ECH configurations, and Reality ML-DSA-65 verification keys to Surge Mac 6.13+.
+- Preserve explicit ALPN and use native negotiation for implicit ALPN on 6.13+. Older releases use the default fingerprint and require an upgrade for ECH or Reality signature verification.
+
+## [1.8.8] - 2026-11-27
+
+### Added
+
+- Per-subscription protocol selection in Surge native mode, with cached discovery counts, Only VLESS and All Protocols shortcuts.
+- Exclude unselected protocols before parameter validation. Preview, manual sync and scheduled sync share the selection.
+- Preserve existing imports and saved choices across runtime changes. Expanded selections require a complete snapshot before offline fallback.
+
 ## [1.8.7] - 2026-11-22
 
 ### Fixed

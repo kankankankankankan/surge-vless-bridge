@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 订阅、原生参数映射、单端点 AnyTLS TLS 设置、私有写入与 Surge CLI。
- * [OUTPUT]: 提供 External 和原生多协议同步、策略组编辑、备份与检查。
+ * [INPUT]: 按协议筛选的订阅、原生参数映射、单端点 AnyTLS 设置与 Surge CLI。
+ * [OUTPUT]: 提供 External 和原生多协议同步、优选候选名单、策略组编辑、备份与检查。
  * [POS]: 桥接核心；engines 分发运行方式，Mihomo 复用档案编辑能力。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -18,11 +18,11 @@ import { getVlessSubscriptionNodes } from './parse';
 import { applyAnyTlsSniOverride } from './native/anytls-sni';
 import { nativeXhttpParameters } from './native/xhttp';
 import { nativePolicyParameters } from './native/parameters';
-import { normalizeCertificateFingerprint, validateTlsName } from './native/tls';
+import { compatibleNativeTlsParameters, nativeVlessTlsParameters, normalizeCertificateFingerprint, validateTlsName } from './native/tls';
 import { SubscriptionError } from './utils/subscription-error';
 import { pruneSubscriptionCache, readSubscriptionCache, writeSubscriptionCache } from './utils/subscription-cache';
-import { filterSubscriptionNodes, subscriptionOptionsForUrl } from './utils/subscription-options';
-import { withDirectoryLock } from './utils/operation-lock';
+import { acceptsSubscriptionProtocol, filterSubscriptionNodes, subscriptionCacheCoversProtocols, subscriptionOptionsForUrl, subscriptionProtocolCounts } from './utils/subscription-options';
+import { withBridgeOperation, withDirectoryLock } from './utils/operation-lock';
 import type { AddressResolverConfig, CliConfig, PolicyGroupTargetMode } from './types/cli-config';
 import type { SingBoxVlessOutbound } from './types/sing-box-vless-outbound';
 import { parseTemplate } from './utils/parse-template';
@@ -31,8 +31,11 @@ import { parseVlessNode } from './utils/parse-vless-node';
 import { stopManagedSingBoxProcesses } from './utils/managed-processes';
 import { parseHttpApiSettings, reloadSurgeProfile } from './utils/surge-reload';
 import { planStablePorts, stableNodeIdentity, stableNodeVariant, stablePortFile, type PortEntry, type PortIdentity } from './utils/stable-ports';
-import { findSurgeCli, validateSurgeProfile } from './utils/surge-cli';
+import { findSurgeCli, supportsSurge613Tls, validateSurgeProfile } from './utils/surge-cli';
 import { buildNativeProxyLine, parseNativeProxy, quoteSurgeValue, type NativeProxyNode } from './native/proxy';
+import { directSource, managedProxyBlock, qualityExclusions, qualityPolicy, qualitySourceId, readQualityPolicies, readQualityState,
+  writeQualityManifest, writeQualityState, type QualityPolicy, type QualitySources } from './node-quality';
+import { guardQualityGroups, type QualityGroup } from './node-quality-groups';
 
 const POLICY_REGEX_FILTER = /^((?!Remain|Expired|官网|如需|套餐|去除|剩余|距离|Reset|重置|流量).)+$/;
 const MANAGED_CONFIG_PATTERN = /^sing-box\[\d+\]\.json$/;
@@ -53,6 +56,7 @@ type GeneratedNode = {
 
 type StagedGeneratedNode = GeneratedNode & {
   stagedConfigPath: string;
+  index: number;
 };
 
 type ManagedConfigManifest = {
@@ -339,7 +343,7 @@ export const getConfiguredVlessNodes = (config: CliConfig) =>
     .filter((node): node is string => typeof node === 'string' && node.trim() !== '')
     .map((node) => node.trim());
 
-export const collectVlessNodes = (config: CliConfig) => withDirectoryLock(join(config.outputDir, '.subscription-operation.lock'), async () => {
+export const collectVlessNodes = (config: CliConfig, sources?: QualitySources) => withDirectoryLock(join(config.outputDir, '.subscription-operation.lock'), async () => {
   const subscriptionUrls = getSubscriptionUrls(config);
   if (config.runtimeMode !== 'surge-native' && getConfiguredVlessNodes(config).some(link => !/^vless:\/\//i.test(link))) {
     throw new Error('直接节点包含当前外部内核模式尚未支持的协议，请切回 Surge 原生或移除这些直接节点。');
@@ -349,19 +353,24 @@ export const collectVlessNodes = (config: CliConfig) => withDirectoryLock(join(c
   const describeSubscription = (index: number) => `Subscription ${index + 1} of ${subscriptionUrls.length}`;
   const vlessNodesBySubscription = await Promise.all(
     subscriptionUrls.map(async (subscriptionUrl, index) => {
-      const options = subscriptionOptionsForUrl(config, subscriptionUrl);
+      const savedOptions = subscriptionOptionsForUrl(config, subscriptionUrl);
+      const options = config.runtimeMode === 'surge-native' ? savedOptions : { ...savedOptions, protocols: undefined };
       if (!options.enabled) return [];
       const previous = await readSubscriptionCache(config, subscriptionUrl);
       const checkedAt = new Date().toISOString();
       const skippedReasons: string[] = [];
       const notices: string[] = [];
+      const protocolCounts: Record<string, number> = Object.create(null);
+      const protocolExcludedCount = (counts: Record<string, number>) => Object.entries(counts)
+        .filter(([type]) => !acceptsSubscriptionProtocol(type, options.protocols)).reduce((sum, [, count]) => sum + count, 0);
       let nodes: string[];
       try {
         nodes = await getVlessSubscriptionNodes({
           subscriptionUrl,
           requestHeaders: config.requestHeaders,
           proxyUrl: config.subscriptionProxyUrl,
-          parseOptions: { native: config.runtimeMode === 'surge-native', skipUnsupported: options.skipUnsupported,
+          parseOptions: { native: config.runtimeMode === 'surge-native', skipUnsupported: options.skipUnsupported, protocols: options.protocols,
+            onProtocol: type => { protocolCounts[type] = (protocolCounts[type] ?? 0) + 1; },
             onSkipped: reason => skippedReasons.push(reason), onNotice: message => notices.push(message) },
         });
         nodes.forEach((node, nodeIndex) => {
@@ -372,17 +381,21 @@ export const collectVlessNodes = (config: CliConfig) => withDirectoryLock(join(c
         const detail = error instanceof SubscriptionError ? error.message : '订阅读取失败。';
         failures[index] = `订阅 ${index + 1}：${detail}`;
         // A partial snapshot cannot satisfy a later strict import request.
-        const usableCache = Boolean(previous?.lastSuccessAt && (options.skipUnsupported || !previous.skippedCount));
+        const usableCache = Boolean(previous?.lastSuccessAt && (options.skipUnsupported || !previous.skippedCount)
+          && subscriptionCacheCoversProtocols(previous.protocols, options, config.runtimeMode));
         const cached = usableCache ? previous!.nodes : [];
         const selected = filterSubscriptionNodes(cached, options);
         await writeSubscriptionCache(config, subscriptionUrl, {
           version: 1, nodes: previous?.nodes ?? [], count: selected.length, checkedAt,
           lastSuccessAt: previous?.lastSuccessAt,
           sourceCount: previous?.sourceCount ?? cached.length,
-          filteredCount: cached.length - selected.length,
+          filteredCount: filterSubscriptionNodes(cached, { ...options, include: '', exclude: '' }).length - selected.length,
           skippedCount: previous?.skippedCount,
           skippedReasons: previous?.skippedReasons,
           notices: previous?.notices,
+          protocols: previous?.protocols,
+          protocolCounts: previous?.protocolCounts,
+          protocolFilteredCount: protocolExcludedCount(previous?.protocolCounts ?? subscriptionProtocolCounts(cached)),
           state: usableCache ? 'cached' : 'failed', detail,
         });
         console.warn(`${describeSubscription(index)}: ${detail}${usableCache
@@ -399,11 +412,16 @@ export const collectVlessNodes = (config: CliConfig) => withDirectoryLock(join(c
         skippedCount: skippedReasons.length,
         skippedReasons,
         notices,
+        protocols: options.protocols,
+        protocolCounts,
+        protocolFilteredCount: protocolExcludedCount(protocolCounts),
       });
       if (skippedReasons.length) console.warn(`${describeSubscription(index)}: 已跳过 ${skippedReasons.length} 个不兼容节点。\n${skippedReasons.join('\n')}`);
       if (notices.length) console.warn(`${describeSubscription(index)}: 兼容提示\n${notices.join('\n')}`);
       if (nodes.length === 0) {
-        failures[index] = `订阅 ${index + 1}：已识别订阅，但没有${config.runtimeMode === 'surge-native' ? '可转换为 Surge 原生的' : ' VLESS '}节点。`;
+        failures[index] = options.protocols !== undefined
+          ? `订阅 ${index + 1}：所选协议没有可导入节点，请检查协议选择。`
+          : `订阅 ${index + 1}：已识别订阅，但没有${config.runtimeMode === 'surge-native' ? '可转换为 Surge 原生的' : ' VLESS '}节点。`;
         console.warn(`${describeSubscription(index)} returned no VLESS nodes.`);
       }
       if (nodes.length && !selected.length) failures[index] = `订阅 ${index + 1}：筛选后没有匹配节点。`;
@@ -411,9 +429,20 @@ export const collectVlessNodes = (config: CliConfig) => withDirectoryLock(join(c
     }),
   );
 
-  const nodes = [
-    ...new Set([...vlessNodesBySubscription.flat(), ...getConfiguredVlessNodes(config)].map((node) => node.trim())),
-  ].filter(Boolean);
+  const direct = getConfiguredVlessNodes(config);
+  if (sources) {
+    const mark = (links: string[], source: string) => {
+      for (const link of links) {
+        const key = link.trim();
+        const entries = sources.get(key) ?? new Set<string>();
+        entries.add(source);
+        sources.set(key, entries);
+      }
+    };
+    vlessNodesBySubscription.forEach((links, index) => mark(links, qualitySourceId(subscriptionUrls[index]!)));
+    mark(direct, directSource);
+  }
+  const nodes = [...new Set([...vlessNodesBySubscription.flat(), ...direct].map(node => node.trim()))].filter(Boolean);
   if (nodes.length === 0) {
     throw new Error([config.runtimeMode === 'surge-native'
       ? '没有可转换为 Surge 原生的节点，已保留现有 Surge 配置。'
@@ -658,7 +687,7 @@ const updatePolicyGroup = ({
 
   return surgeText.replace(sectionPattern, (match, sectionTitle, sectionBody) => {
     if (groupPattern.test(sectionBody)) {
-      return `${sectionTitle}${sectionBody.replace(groupPattern, groupLine)}`;
+      return `${sectionTitle}${sectionBody.replace(groupPattern, () => groupLine)}`;
     }
 
     return `${match}\n${groupLine}`;
@@ -1047,6 +1076,30 @@ const policyGroupLines = (surgeText: string) => {
   return lines;
 };
 
+export const applyQualityCandidates = (config: CliConfig, profile: string, names: string[], exclusions: Set<string>) => {
+  const bridge = config.policyGroupName;
+  const groups = new Map<string, QualityGroup>();
+  if (exclusions.size) {
+    for (const [name, line] of policyGroupLines(profile)) {
+      const definition = line.slice(line.indexOf('=') + 1);
+      const tokens = splitPolicyGroupTokens(definition.slice(0, findInlineRequirementIndex(definition)));
+      const parameterIndex = policyGroupParameterIndex(tokens);
+      const parameter = (key: string) => tokens.find(token => new RegExp(`^${key}\\s*=`, 'i').test(token.value))
+        ?.value.replace(/^[^=]+=\s*/, '').replace(/^(["'])(.*)\1$/, '$2');
+      groups.set(name, {
+        explicit: tokens.slice(1, parameterIndex < 0 ? undefined : parameterIndex).map(token => token.value),
+        includes: includeOtherGroupNames(tokens),
+        includeAll: /^(1|true)$/i.test(parameter('include-all-proxies') ?? ''),
+        regex: parameter('policy-regex-filter'),
+      });
+    }
+  }
+  const allProxies = [...(profile.match(/\[Proxy\]([\s\S]*?)(?=\n\[|$)/)?.[1] ?? '')
+    .matchAll(/^[ \t]*([^#;=\r\n]+?)\s*=/gm)].map(match => match[1]!.trim());
+  const plan = guardQualityGroups({ groups, bridge, names, allProxies, exclusions });
+  return { ...plan, updated: updatePolicyGroup({ surgeText: profile, policyGroupName: bridge, nodeNames: plan.candidates }) };
+};
+
 const policyGroupChangePreview = ({ source, updated, config }: { source: string; updated: string; config: CliConfig }) => {
   const beforeLines = policyGroupLines(source);
   const afterLines = policyGroupLines(updated);
@@ -1172,10 +1225,12 @@ export const buildSurgeProfile = async ({
   config,
   proxyLines,
   nodeNames,
+  qualityPolicies,
 }: {
   config: CliConfig;
   proxyLines: string[];
   nodeNames: string[];
+  qualityPolicies?: QualityPolicy[];
 }) => {
   const source = await readTextFile(config.surgeConfigPath);
   const withProxyBlock = updateProxyBlock({
@@ -1203,16 +1258,37 @@ export const buildSurgeProfile = async ({
     action: 'remove',
   });
 
-  const updated = updateMihomoProcessRule({
+  const fullProfile = updateMihomoProcessRule({
     surgeText: withTargets,
     enabled: config.runtimeMode === 'mihomo',
     processName: basename(config.mihomo.binary),
   });
+  const previousPolicies = qualityPolicies ?? await readQualityPolicies(config, source);
+  const state = await readQualityState(config);
+  const exclusions = state?.approved ? qualityExclusions(previousPolicies, state) : new Set<string>();
+  const updated = exclusions.size ? applyQualityCandidates(config, fullProfile, nodeNames, exclusions).updated : fullProfile;
 
   return {
     source,
     updated,
     policyGroupChanges: policyGroupChangePreview({ source, updated, config }),
+    commitQuality: async () => {
+      if (qualityPolicies || (previousPolicies.length === nodeNames.length
+        && previousPolicies.every(policy => nodeNames.includes(policy.name)))) {
+        await writeQualityManifest(config, updated, previousPolicies).catch(() => {
+          console.warn('节点优选索引未能保存，请检查输出目录权限后重新同步。');
+        });
+        const qualityState = await readQualityState(config);
+        if (qualityState?.issue) {
+          const currentIds = new Set(previousPolicies.map(policy => policy.id));
+          const records = Object.fromEntries(Object.entries(qualityState.records)
+            .filter(([id]) => currentIds.has(id)));
+          await writeQualityState(config, { ...qualityState, issue: undefined, records }).catch(() => {
+            console.warn('节点优选状态未能刷新，请重新运行一次优选预览。');
+          });
+        }
+      }
+    },
   };
 };
 
@@ -1292,6 +1368,7 @@ const generateConfigsFromOutbounds = async ({
         configPath: join(config.outputDir, fileName),
         stagedConfigPath,
         server: outbound.server,
+        index,
       } satisfies StagedGeneratedNode;
     }),
   );
@@ -1372,11 +1449,17 @@ export const buildNativeVlessProxyLine = ({
   outbound,
   config,
   policyParameters = {},
+  sourceParameters,
+  supportsSurge613 = false,
+  onNotice,
 }: {
   nodeName: string;
   outbound: SingBoxVlessOutbound;
   config: Pick<CliConfig, 'tcpFastOpen'>;
   policyParameters?: Record<string, string>;
+  sourceParameters?: URLSearchParams;
+  supportsSurge613?: boolean;
+  onNotice?: (message: string) => void;
 }) => {
   if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(outbound.uuid)
     && (Buffer.byteLength(outbound.uuid) < 1 || Buffer.byteLength(outbound.uuid) > 30)) {
@@ -1402,7 +1485,13 @@ export const buildNativeVlessProxyLine = ({
     if (outbound.tls?.certificate_verify_name) appendSurgeParameter(parameters, 'server-cert-verify-name',
       validateTlsName(outbound.tls.certificate_verify_name, '证书校验名称'));
   }
-  if (outbound.tls?.alpn?.length && !outbound.tls.reality) {
+  const tlsParameters = sourceParameters ? compatibleNativeTlsParameters(
+    nativeVlessTlsParameters(sourceParameters), supportsSurge613, onNotice,
+  ) : {};
+  // Let newer Surge negotiate implicit ALPN for each transport and fingerprint.
+  const explicitAlpn = sourceParameters?.has('alpn');
+  if (outbound.tls?.alpn?.length && (!outbound.tls.reality || (supportsSurge613 && explicitAlpn)) &&
+      (!supportsSurge613 || !sourceParameters || explicitAlpn)) {
     appendSurgeParameter(parameters, 'alpn', outbound.tls.alpn.join(','));
   }
 
@@ -1433,7 +1522,7 @@ export const buildNativeVlessProxyLine = ({
     }
   }
 
-  const common = { ...(config.tcpFastOpen ? { tfo: 'true' } : {}), 'ip-version': 'prefer-v4', ...policyParameters };
+  const common = { ...(config.tcpFastOpen ? { tfo: 'true' } : {}), 'ip-version': 'prefer-v4', ...policyParameters, ...tlsParameters };
   for (const [key, value] of Object.entries(common)) appendSurgeParameter(parameters, key, value);
   return parameters.join(', ');
 };
@@ -1453,7 +1542,8 @@ export const syncNativeSurgeToSurge = async (config: CliConfig, { dryRun = false
   await ensureSurgeNativePaths(config);
   await ensureWritableDirs(config);
 
-  const vlessNodes = await collectVlessNodes(config);
+  const sources: QualitySources = new Map();
+  const vlessNodes = await collectVlessNodes(config, sources);
   const unnamed = vlessNodes.map(link => /^vless:\/\//i.test(link) && !decodeURIComponent(new URL(link).hash.slice(1)).trim());
   const outbounds = vlessNodes.map((link, index) => {
     if (!/^vless:\/\//i.test(link)) return applyAnyTlsSniOverride(parseNativeProxy(link, index), config.anytlsSniOverrides);
@@ -1466,12 +1556,21 @@ export const syncNativeSurgeToSurge = async (config: CliConfig, { dryRun = false
   const reserved = unmanagedProfile.split('\n').map(line => line.match(/^\s*([^#;\[\]=][^=]*?)\s*=/)?.[1]?.trim())
     .filter((name): name is string => Boolean(name));
   const names = stablePolicyNames(outbounds, [], unnamed, [...reserved, config.policyGroupName]);
-  const proxyLines = outbounds.map((outbound, index) => outbound.type === 'vless'
-    ? buildNativeVlessProxyLine({ nodeName: names[index]!, outbound, config,
-      policyParameters: nativePolicyParameters(new URL(vlessNodes[index]!).searchParams) })
-    : buildNativeProxyLine(names[index]!, outbound, config.tcpFastOpen, config.udpRelay));
-  const surgeProfile = await buildSurgeProfile({ config, proxyLines, nodeNames: names });
-  const validation = await validateSurgeProfile(surgeProfile.updated, config.surgeConfigPath);
+  const cli = await findSurgeCli();
+  const supportsSurge613 = await supportsSurge613Tls(cli);
+  const notices = new Set<string>();
+  const onNotice = (message: string) => { notices.add(message); };
+  const proxyLines = outbounds.map((outbound, index) => {
+    if (outbound.type !== 'vless') return buildNativeProxyLine(names[index]!, outbound, config.tcpFastOpen, config.udpRelay, supportsSurge613, onNotice);
+    const sourceParameters = new URL(vlessNodes[index]!).searchParams;
+    return buildNativeVlessProxyLine({ nodeName: names[index]!, outbound, config, sourceParameters, supportsSurge613, onNotice,
+      policyParameters: nativePolicyParameters(sourceParameters) });
+  });
+  for (const notice of notices) console.warn(notice);
+  const qualityPolicies = names.map((name, index) => qualityPolicy(name, vlessNodes[index]!, sources,
+    outbounds[index]!.type === 'anytls' ? JSON.stringify(outbounds[index]) : ''));
+  const surgeProfile = await buildSurgeProfile({ config, proxyLines, nodeNames: names, qualityPolicies });
+  const validation = await validateSurgeProfile(surgeProfile.updated, config.surgeConfigPath, { cliPath: cli ?? null });
   const previousNativeBlock = surgeProfile.source.match(/# vless start([\s\S]*?)# vless end/)?.[1] ?? '';
   const previousNativeNames = previousNativeBlock
     .split('\n')
@@ -1507,7 +1606,7 @@ export const syncNativeSurgeToSurge = async (config: CliConfig, { dryRun = false
         runtimeMode: 'surge-native' as const,
         engineLabel: 'Surge 原生',
         proxyFormat: '原生多协议',
-        validationSummary: validation.checked ? 'Surge 原生 VLESS / 多协议配置已通过校验' : validation.warning!,
+        validationSummary: [validation.checked ? 'Surge 原生 VLESS / 多协议配置已通过校验' : validation.warning!, ...notices].join('。'),
         nodes: names.map((name, index) => ({ name, server: outbounds[index]!.server, port: outbounds[index]!.server_port })),
       },
     };
@@ -1515,6 +1614,7 @@ export const syncNativeSurgeToSurge = async (config: CliConfig, { dryRun = false
 
   const backupPath = await backupSurgeProfile(config);
   await writeTextFile(config.surgeConfigPath, surgeProfile.updated);
+  await surgeProfile.commitQuality();
   await removeNativeManagedFiles(config);
   if (config.subscriptionOutputPath) await writeTextFile(config.subscriptionOutputPath, `${vlessNodes.join('\n')}\n`);
   await maybeReloadSurge(config, surgeProfile.updated);
@@ -1524,14 +1624,17 @@ export const syncNativeSurgeToSurge = async (config: CliConfig, { dryRun = false
 const reportDryRun = async ({
   config,
   generated,
+  qualityPolicies,
 }: {
   config: CliConfig;
   generated: { generated: StagedGeneratedNode[]; proxyLines: string[]; nodeNames: string[] };
+  qualityPolicies: QualityPolicy[];
 }) => {
   const { source, updated, policyGroupChanges } = await buildSurgeProfile({
     config,
     proxyLines: generated.proxyLines,
     nodeNames: generated.nodeNames,
+    qualityPolicies,
   });
   const surgeValidation = await validateSurgeProfile(updated, config.surgeConfigPath);
 
@@ -1553,7 +1656,7 @@ const reportDryRun = async ({
       ? `Surge profile unchanged: ${config.surgeConfigPath}`
       : `Surge profile would change: ${config.surgeConfigPath}`,
   );
-  console.log(`Policy group: ${config.policyGroupName} = url-test, ${generated.nodeNames.join(', ')}`);
+  console.log(`Policy group: ${policyGroupLines(updated).get(config.policyGroupName) ?? config.policyGroupName}`);
   const policyGroupTargets = configuredPolicyGroupTargets(config);
   const policyGroupExclusions = configuredPolicyGroupExclusions(config);
   const policyGroupTargetModes = configuredPolicyGroupTargetModes(config);
@@ -1643,7 +1746,8 @@ export const syncSubscriptionToSurge = async (config: CliConfig, { dryRun = fals
   await ensureRuntimePaths(config);
   await ensureWritableDirs(config);
 
-  const vlessNodes = await collectVlessNodes(config);
+  const sources: QualitySources = new Map();
+  const vlessNodes = await collectVlessNodes(config, sources);
 
   const { outbounds, unnamed } = parseSyncVlessNodes(vlessNodes);
 
@@ -1654,11 +1758,12 @@ export const syncSubscriptionToSurge = async (config: CliConfig, { dryRun = fals
 
   try {
     const generated = await generateConfigsFromOutbounds({ outbounds, unnamed, config, stagingDir });
+    const qualityPolicies = generated.generated.map(entry => qualityPolicy(entry.nodeName, vlessNodes[entry.index]!, sources));
 
     // The staging directory already holds validated configs, so a dry run can report exactly what a
     // real sync would produce without having written anything outside it.
     if (dryRun) {
-      const preview = await reportDryRun({ config, generated });
+      const preview = await reportDryRun({ config, generated, qualityPolicies });
       return { dryRun: true as const, backupPath: undefined, count: generated.nodeNames.length, preview };
     }
 
@@ -1666,6 +1771,7 @@ export const syncSubscriptionToSurge = async (config: CliConfig, { dryRun = fals
       config,
       proxyLines: generated.proxyLines,
       nodeNames: generated.nodeNames,
+      qualityPolicies,
     });
     await validateSurgeProfile(surgeProfile.updated, config.surgeConfigPath);
 
@@ -1673,6 +1779,7 @@ export const syncSubscriptionToSurge = async (config: CliConfig, { dryRun = fals
 
     await promoteGeneratedConfigs(config, generated.generated);
     await writeTextFile(config.surgeConfigPath, surgeProfile.updated);
+    await surgeProfile.commitQuality();
 
     const removedCount = await removeStaleConfigs(config.outputDir, generated.generated);
     if (removedCount > 0) {
@@ -1762,6 +1869,7 @@ export const rebuildSurgeFromLocalConfigs = async (config: CliConfig) => {
   await validateSurgeProfile(surgeProfile.updated, config.surgeConfigPath);
   const backupPath = await backupSurgeProfile(config);
   await writeTextFile(config.surgeConfigPath, surgeProfile.updated);
+  await surgeProfile.commitQuality();
 
   await maybeReloadSurge(config, surgeProfile.updated);
 
@@ -1771,7 +1879,7 @@ export const rebuildSurgeFromLocalConfigs = async (config: CliConfig) => {
   };
 };
 
-export const restoreSurgeProfileBackup = async ({ config, backupPath }: { config: CliConfig; backupPath?: string }) => {
+export const restoreSurgeProfileBackup = ({ config, backupPath }: { config: CliConfig; backupPath?: string }) => withBridgeOperation(config, async () => {
   const resolvedBackupPath = backupPath ? resolve(backupPath) : undefined;
   const targetPath = resolvedBackupPath ?? (await findLatestBackup(config.backupDir));
 
@@ -1784,7 +1892,7 @@ export const restoreSurgeProfileBackup = async ({ config, backupPath }: { config
   await writeBinaryFile(config.surgeConfigPath, restored);
   await maybeReloadSurge(config, await readTextFile(config.surgeConfigPath));
   return targetPath;
-};
+});
 
 const readJsonCompatibleBinary = (path: string) => readFile(path);
 

@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Surge installation paths, CLI version output, and candidate profile content.
+ * [OUTPUT]: CLI discovery, native TLS capability detection, and offline profile validation.
+ * [POS]: Boundary between Bridge and the local Surge installation.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, rm, stat, writeFile } from 'node:fs/promises';
@@ -26,6 +32,22 @@ export const findSurgeCli = async ({
     }
   }
   return undefined;
+};
+
+export const supportsSurge613Tls = async (cli: string | undefined): Promise<boolean> => {
+  if (!cli) return false;
+  try {
+    const app = /^(.*\/Surge\.app\/Contents)\/Applications\/surge-cli$/.exec(cli);
+    const { stdout } = app
+      ? await execFileAsync('/usr/bin/plutil', ['-extract', 'CFBundleShortVersionString', 'raw', '-o', '-', join(app[1]!, 'Info.plist')], { timeout: 3000 })
+      : await execFileAsync(cli, ['version'], { timeout: 3000, maxBuffer: 16 * 1024 });
+    const match = /^(?:Surge(?: Mac)?\s+)?(\d+)\.(\d+)\.\d+\b/.exec(stdout.trim());
+    if (!match) return false;
+    const major = Number(match[1]);
+    return major > 6 || (major === 6 && Number(match[2]) >= 13);
+  } catch {
+    return false;
+  }
 };
 
 export const validateSurgeProfile = async (

@@ -75,7 +75,13 @@ Base64 属于编码，可以自动识别。需要密钥或专用解密流程的�
 
 从 `1.8.0` 起，订阅行可取消启用，停用后不下载、不参与同步且保留缓存。展开「筛选与兼容」可按名称包含和排除文字筛选，不区分大小写，排除优先；VMess JSON 中的名称同样可筛选。匹配数量由上次成功缓存预估，保存后运行预览可确认最新结果。勾选「跳过不支持的节点」后，只跳过已识别的不兼容节点参数，并显示节点序号和原因；语法错误、缺失必要参数或没有可用节点仍会拒绝更新。默认保持严格解析。原生缓存与外部内核的 VLESS 缓存隔离，首次升级保留旧版有效快照作为回退。
 
-在「节点诊断」筛选并勾选已同步节点，可全选匹配列表或清空选择。批量检测逐个执行并显示进度，停止操作等待当前节点结束。External/Mihomo 的 TCP 测试 HTTPS 目标，UDP 使用设置中的目标，关闭 UDP 转发时显示未检测；两者测试本机桥接链路。Surge 原生测试经过 Surge 自身策略。检测期间同步与更新互斥。
+在「节点诊断」勾选节点后，点「测速所选」。同一行显示 HTTP 延迟、下载速度和 UDP 结果。下载通过当前 Surge 策略执行，沿用优选的测速源，每节点最多请求 4 MiB。批量测速逐个更新结果，停止操作会等待当前节点结束。旧版 Surge 或档案未加载时，详情会显示测速不可用的原因。
+
+点节点右侧的「锁定」可保留它在 Bridge 候选组，节点仍会参加检测。点「解锁」恢复自动筛选。锁定按节点身份保存在本机，订阅刷新或重启应用后仍然有效。节点必须仍在订阅或直接添加的来源内。升级后若缺少锁定按钮，先同步当前档案以生成节点索引。
+
+Surge 原生模式在每个订阅下显示「导入协议」。可点「仅 VLESS」，或分别勾选 VLESS、AnyTLS、SS、VMess、Trojan、Hysteria2 和 TUIC；TUIC 包含 v4/v5。每种协议旁的数量来自上次成功获取的内容，未获取时显示「待识别」。未选协议在参数校验前排除，不参与同步。选择后保存，再预览确认最终增删；已有直接节点不受订阅筛选影响。
+
+已有订阅默认保持全部受支持协议。CLI 可在对应的 `subscriptionOptions` 中设置 `"protocols": ["vless", "anytls"]`；省略字段跟随全部受支持协议，空数组不导入该订阅的任何协议。所有来源筛选后均为空时保留现有 Surge 配置。扩大选择而缓存不完整时，界面提示重新预览获取；下载失败时拒绝使用缺失协议的缓存。External 和 Mihomo 始终提取 VLESS，原生协议选择保留至切回原生模式。后台定时同步使用同一配置。
 
 同步前会自动寻找 Surge.app 内置的 `surge-cli`，对完整候选配置执行原生校验。检查失败时不应用候选配置；未找到 CLI 时，预览明确标记原生校验未执行。若命中旧配置本身的语法问题，也需要先修复后同步。自动重载继续优先使用已配置的 HTTP API，再使用内置 CLI 或 PATH 中的 CLI。
 
@@ -231,6 +237,18 @@ Mihomo 模式会显示独立的「节点 DNS」区域，支持：
 
 启用前会执行环境检查。存在必填项问题时，应用会拒绝注册定时任务。
 
+### 节点优选
+
+1. 同步一次节点，在 Surge 中启用同一份可编辑配置。
+2. 打开「定时任务 > 节点优选」。选择订阅，设置探活、测速间隔和最低下载速度，然后运行预览。
+3. 在「节点诊断 > 优选结果」核对拟移出、恢复和地区组保底。开启 Surge 自动重载后可确认启用自动优选。
+
+优选通过同一条 Surge 策略测试 External、Mihomo 和原生节点。探活量少，可设得更频繁。两轮连续不可达或两次下载低于门槛后，节点会移出 Bridge 候选组。节点仍在 `[Proxy]`，复测恢复后会加回。直接引用该节点的组和 `include-all-proxies` 组仍可使用它。受 Bridge 影响且将筛空的地区组至少保留一个候选。
+
+默认下载源为 Cloudflare。自建测速 Worker 支持 `/<字节数>` 时，可填写它的 HTTPS 根地址。Bridge 先用 HEAD 校验大小，再发出单节点下载。每节点每轮请求的下载样本最多 4 MiB，测速结果表示该目标的实际小样本吞吐。测速源故障、全体节点异常或活动档案不匹配时保留现有候选名单。
+
+确认启用后，独立的 macOS 后台任务在登录会话中运行，Bridge 窗口可关闭。Surge 须运行并启用同一份档案。可在同一处点击「暂停并恢复全部」。
+
 相关文件：
 
 ```text
@@ -290,11 +308,11 @@ npm run desktop:dmg
 
 ```bash
 npm run build:desktop
-npx electron-builder --mac dmg --arm64 --x64 --publish never --config.directories.output=release/1.8.7
-npm run desktop:verify -- "release/1.8.7/mac-arm64/Surge VLESS Bridge.app"
-npm run desktop:smoke -- "release/1.8.7/mac-arm64/Surge VLESS Bridge.app"
-npm run desktop:verify -- "release/1.8.7/mac/Surge VLESS Bridge.app"
-npm run desktop:smoke -- "release/1.8.7/mac/Surge VLESS Bridge.app"
+npx electron-builder --mac dmg --arm64 --x64 --publish never --config.directories.output=release/1.8.12
+npm run desktop:verify -- "release/1.8.12/mac-arm64/Surge VLESS Bridge.app"
+npm run desktop:smoke -- "release/1.8.12/mac-arm64/Surge VLESS Bridge.app"
+npm run desktop:verify -- "release/1.8.12/mac/Surge VLESS Bridge.app"
+npm run desktop:smoke -- "release/1.8.12/mac/Surge VLESS Bridge.app"
 ```
 
 `npm test` 会重建并清空 `dist`，测试后先执行 `build:desktop` 再打包。验收脚本不再默认读取旧 `release/mac` 或 `release/mac-arm64`。版本号改变时同步替换上例目录。

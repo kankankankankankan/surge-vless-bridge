@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Desktop service, subscription parser and isolated loopback source fixtures.
- * [OUTPUT]: Source filtering, cache safety and save/preview/sync regression checks.
+ * [OUTPUT]: Protocol/name selection, cache coverage and save/preview/sync regression checks.
  * [POS]: Subscription lifecycle boundary tests without changing user configurations.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -135,7 +135,7 @@ test('desktop filtering preview uses private cache without fetching and wizard s
   service.getState = async () => ({});
   const before = f.requests();
   assert.deepEqual(await service.previewSourceFilters({ subscriptionUrl: f.config.subscriptionUrls[0], options: normalizeSubscriptionOptions({ include: 'hk', exclude: 'B' }) }),
-    { available: true, total: 3, matched: 1, skipped: 0 });
+    { available: true, total: 3, matched: 1, skipped: 0, protocolCounts: { vless: 3 }, requiresRefresh: false });
   assert.equal(f.requests(), before);
   await service.saveSources({ subscriptionUrls: f.config.subscriptionUrls, subscriptionNames: ['Renamed'], vlessNodes: [] });
   const saved = JSON.parse(await readFile(configPath, 'utf8'));
@@ -179,4 +179,109 @@ test('changed mixed-protocol source previews and syncs while no-VLESS updates pr
   assert.equal(empty.success, false);
   assert.match(empty.message, /已识别订阅，但没有可转换为 Surge 原生的/);
   assert.equal(await readFile(f.config.surgeConfigPath, 'utf8'), after);
+});
+
+const mixedProtocols = () => JSON.stringify({ proxies: [
+  { ...supported, name: 'HK VLESS', uuid: '00000000-0000-4000-8000-000000000001' },
+  { type: 'vmess', name: 'HK VMess', server: 'vmess.example', port: 443,
+    uuid: '00000000-0000-4000-8000-000000000002', alterId: 0, cipher: 'auto', tls: true },
+  { type: 'anytls', name: 'JP AnyTLS', server: 'anytls.example', port: 443, password: 'test-only' },
+] });
+
+test('protocol selection is explicit, normalized and combined with literal name filters', () => {
+  const options = normalizeSubscriptionOptions({ protocols: ['vmess', 'vless', 'vmess'], include: 'hk', exclude: 'vmess' });
+  assert.deepEqual(options.protocols, ['vless', 'vmess']);
+  assert.equal(normalizeSubscriptionOptions().protocols, undefined);
+  assert.deepEqual(normalizeSubscriptionOptions({ protocols: [] }).protocols, []);
+  for (const protocols of ['vless', ['future'], null, [42]]) {
+    assert.throws(() => normalizeSubscriptionOptions({ protocols }), /协议选择无效/);
+  }
+  const nodes = parseSubscriptionNodes(mixedProtocols(), { native: true });
+  assert.deepEqual(filterSubscriptionNodes(nodes, options), [nodes[0]]);
+});
+
+test('unselected protocols are counted without validating their incompatible parameters in Clash and URI input', () => {
+  const counts = {};
+  const options = { native: true, protocols: ['vless'], onProtocol: type => { counts[type] = (counts[type] ?? 0) + 1; } };
+  const body = JSON.parse(mixedProtocols());
+  body.proxies[1].network = 'grpc';
+  body.proxies[2].password = null;
+  assert.equal(parseSubscriptionNodes(JSON.stringify(body), options).length, 1);
+  assert.deepEqual(counts, { vless: 1, vmess: 1, anytls: 1 });
+  assert.throws(() => parseSubscriptionNodes(JSON.stringify(body), { native: true }), /VMess/);
+  assert.equal(parseSubscriptionNodes([vlessLink(1), 'vmess://INVALID-FIXTURE'].join('\n'), options).length, 1);
+  assert.equal(parseSubscriptionNodes('hy2://test-only@node.example:443\ntuic-v5://test-only@node.example:443', {
+    native: true, protocols: ['vless'], onProtocol: options.onProtocol,
+  }).length, 0);
+  assert.equal(counts.hysteria2, 1);
+  assert.equal(counts.tuic, 1);
+});
+
+test('native protocol changes persist, preview and sync remove deselected nodes, and expansion requires complete cache', async t => {
+  const f = await fixture(t);
+  f.config.runtimeMode = 'surge-native';
+  f.setBody(mixedProtocols());
+  const configPath = path.join(f.root, 'config.json');
+  await writeFile(configPath, JSON.stringify(f.config));
+  const service = new DesktopService({ configPath, executablePath: process.execPath, scheduledEntryPath: '/unused' });
+  service.getState = async () => ({});
+  assert.equal((await service.runAction('sync')).count, 3);
+  const cachedPreview = await service.previewSourceFilters({ subscriptionUrl: f.config.subscriptionUrls[0], options: normalizeSubscriptionOptions({ protocols: ['vless'] }) });
+  assert.equal(cachedPreview.matched, 1);
+  assert.equal(cachedPreview.total, 3);
+  assert.deepEqual(cachedPreview.protocolCounts, { vless: 1, vmess: 1, anytls: 1 });
+  assert.equal(cachedPreview.requiresRefresh, false);
+  await service.saveSources({ subscriptionUrls: f.config.subscriptionUrls,
+    subscriptionOptions: [normalizeSubscriptionOptions({ protocols: ['vless'] })], vlessNodes: [] });
+  const before = await readFile(f.config.surgeConfigPath, 'utf8');
+  const preview = await service.runAction('preview');
+  assert.equal(preview.preview.count, 1, preview.message);
+  assert.equal(await readFile(f.config.surgeConfigPath, 'utf8'), before);
+  assert.equal((await service.runAction('sync')).count, 1);
+  const profile = await readFile(f.config.surgeConfigPath, 'utf8');
+  assert.doesNotMatch(profile, /= vmess,|= anytls,/);
+  assert.match(profile, /HK VLESS = vless,/);
+  const saved = JSON.parse(await readFile(configPath, 'utf8'));
+  assert.deepEqual(saved.subscriptionOptions[0].protocols, ['vless']);
+  const cache = await readSubscriptionCache(saved, saved.subscriptionUrls[0]);
+  assert.equal(cache.protocolFilteredCount, 2);
+  assert.equal(cache.nodes.length, 1);
+  assert.equal((await service.previewSourceFilters({ subscriptionUrl: saved.subscriptionUrls[0], options: normalizeSubscriptionOptions() })).requiresRefresh, true);
+  f.setCode(403);
+  assert.equal((await collectVlessNodes(saved)).length, 1);
+  saved.subscriptionOptions[0] = normalizeSubscriptionOptions();
+  await assert.rejects(collectVlessNodes(saved), /没有可转换/);
+  assert.equal(await readFile(saved.surgeConfigPath, 'utf8'), profile);
+  f.setCode(200);
+  assert.equal((await collectVlessNodes(saved)).length, 3);
+  saved.subscriptionOptions[0] = normalizeSubscriptionOptions({ protocols: [] });
+  await assert.rejects(collectVlessNodes(saved), /所选协议没有可导入/);
+  assert.equal(await readFile(saved.surgeConfigPath, 'utf8'), profile);
+});
+
+test('external backends keep VLESS imports while retaining the saved native protocol choice', async t => {
+  const f = await fixture(t);
+  f.setBody(mixedProtocols());
+  f.config.subscriptionOptions[0] = normalizeSubscriptionOptions({ protocols: ['anytls'] });
+  for (const runtimeMode of ['external', 'mihomo']) {
+    f.config.runtimeMode = runtimeMode;
+    const nodes = await collectVlessNodes(f.config);
+    assert.equal(nodes.length, 1);
+    assert.match(nodes[0], /^vless:/);
+    assert.deepEqual(f.config.subscriptionOptions[0].protocols, ['anytls']);
+  }
+});
+
+test('offline narrowing reports protocol exclusions separately from name exclusions', async t => {
+  const f = await fixture(t);
+  f.config.runtimeMode = 'surge-native';
+  f.setBody(mixedProtocols());
+  await collectVlessNodes(f.config);
+  f.config.subscriptionOptions[0] = normalizeSubscriptionOptions({ protocols: ['vless'] });
+  f.setCode(403);
+  assert.equal((await collectVlessNodes(f.config)).length, 1);
+  const cache = await readSubscriptionCache(f.config, f.config.subscriptionUrls[0]);
+  assert.equal(cache.protocolFilteredCount, 2);
+  assert.equal(cache.filteredCount, 0);
+  assert.equal(cache.nodes.length, 3);
 });

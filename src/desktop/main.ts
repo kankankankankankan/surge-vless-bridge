@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: Electron lifecycle, packaged resource paths and desktop service.
+ * [OUTPUT]: Browser windows and IPC, including node quality progress.
+ * [POS]: Main-process entry and renderer transport.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from 'electron';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -88,6 +94,13 @@ const createWindow = () => {
 const registerIpc = () => {
   ipcMain.handle('desktop:get-version', applicationVersion);
   ipcMain.handle('desktop:get-state', () => service.getState());
+  ipcMain.handle('desktop:run-quality', (event, input: Parameters<DesktopService['runQuality']>[0]) =>
+    service.runQuality(input, progress => {
+      if (!event.sender.isDestroyed()) event.sender.send('desktop:quality-progress', progress);
+    }));
+  ipcMain.handle('desktop:stop-quality', () => service.stopQuality());
+  ipcMain.handle('desktop:set-quality-lock', (_event, input: Parameters<DesktopService['setQualityLock']>[0]) =>
+    service.setQualityLock(input));
   ipcMain.handle(
     'desktop:inspect-policy-groups',
     (_event, input: { surgeConfigPath: string; policyGroupName: string }) => service.inspectPolicyGroups(input),

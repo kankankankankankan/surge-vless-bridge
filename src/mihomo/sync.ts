@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: VLESS sources, stable listeners, Mihomo lifecycle and the Surge profile builder.
+ * [OUTPUT]: Validated sync, rebuild, cleanup and quality policy membership.
+ * [POS]: Mihomo synchronization adapter for the shared Bridge engine dispatcher.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmod, copyFile, mkdir, readFile, readdir, rename, rm } from 'node:fs/promises';
@@ -27,6 +33,7 @@ import { validateSurgeProfile } from '../utils/surge-cli';
 import { buildMihomoSurgeProxyLine, mapVlessToMihomoProxy, renderMihomoConfig, type MihomoNode } from './config';
 import { defaultMihomoLaunchAgentPath, getMihomoServiceStatus, installMihomoLaunchAgent, renderMihomoLaunchAgentPlist, stopMihomoLaunchAgent, waitForMihomoRuntime } from './launch-agent';
 import { readMihomoVersion } from './dependencies';
+import { qualityPolicy, type QualityPolicy, type QualitySources } from '../node-quality';
 
 const execFileAsync = promisify(execFile);
 const CONFIG_FILE_NAME = 'config.yaml';
@@ -40,14 +47,11 @@ const validateUdpTarget = (config: CliConfig) => {
   }
 };
 
-const collectOutbounds = async (config: CliConfig) => {
-  ensureRequiredConfig(config);
-  const links = await collectVlessNodes(config);
-  return { links, ...parseSyncVlessNodes(links) };
-};
-
 const buildNodes = async (config: CliConfig) => {
-  const { links, outbounds, unnamed } = await collectOutbounds(config);
+  ensureRequiredConfig(config);
+  const sources: QualitySources = new Map();
+  const links = await collectVlessNodes(config, sources);
+  const { outbounds, unnamed } = parseSyncVlessNodes(links);
   const previous: PortEntry[] = [];
   const previousNames: PortIdentity[] = [];
   const configPath = join(config.mihomo.dataDir, CONFIG_FILE_NAME);
@@ -85,7 +89,9 @@ const buildNodes = async (config: CliConfig) => {
     };
   });
   nodes.sort((left, right) => left.port - right.port);
-  return { links, nodes, commitPorts: allocation.commit };
+  const mappedPolicies = new Map(names.map((name, index) => [name, qualityPolicy(name, links[index]!, sources)]));
+  const qualityPolicies = nodes.map(node => mappedPolicies.get(node.name)!);
+  return { links, nodes, qualityPolicies, commitPorts: allocation.commit };
 };
 
 const validateMihomoConfig = async (binary: string, candidatePath: string) => {
@@ -141,9 +147,7 @@ const syncOperations = {
   },
 };
 
-const previewFromNodes = async (config: CliConfig, nodes: MihomoNode[]) => {
-  const proxyLines = nodes.map((node) => buildMihomoSurgeProxyLine({ name: node.name, port: node.port, config }));
-  const profile = await buildSurgeProfile({ config, proxyLines, nodeNames: nodes.map((node) => node.name) });
+const previewFromNodes = async (config: CliConfig, nodes: MihomoNode[], profile: Awaited<ReturnType<typeof buildSurgeProfile>>) => {
   const previous = await readMihomoNodes(config).catch(() => []);
   const previousNames = new Set(previous.map((node) => node.name));
   const nextNames = new Set(nodes.map((node) => node.name));
@@ -198,7 +202,7 @@ export const syncMihomoToSurge = async (config: CliConfig, { dryRun = false, ope
   validateUdpTarget(config);
   await mkdir(config.mihomo.dataDir, { recursive: true, mode: 0o700 });
   await mkdir(config.backupDir, { recursive: true, mode: 0o700 });
-  const { links, nodes, commitPorts } = await buildNodes(config);
+  const { links, nodes, qualityPolicies, commitPorts } = await buildNodes(config);
   const candidatePath = join(config.mihomo.dataDir, `.candidate-${randomUUID()}.yaml`);
   const nextConfig = renderMihomoConfig({ nodes, config });
   await writeTextFile(candidatePath, nextConfig);
@@ -206,12 +210,13 @@ export const syncMihomoToSurge = async (config: CliConfig, { dryRun = false, ope
 
   try {
     await validateMihomoConfig(config.mihomo.binary, candidatePath);
-    const preview = await previewFromNodes(config, nodes);
     const profile = await buildSurgeProfile({
       config,
       proxyLines: nodes.map((node) => buildMihomoSurgeProxyLine({ name: node.name, port: node.port, config })),
       nodeNames: nodes.map((node) => node.name),
+      qualityPolicies,
     });
+    const preview = await previewFromNodes(config, nodes, profile);
     const surgeValidation = await validateSurgeProfile(profile.updated, config.surgeConfigPath);
     preview.validationSummary = surgeValidation.checked ? 'Mihomo 与 Surge 配置已通过校验'
       : `Mihomo 配置已通过校验；${surgeValidation.warning}`;
@@ -244,6 +249,7 @@ export const syncMihomoToSurge = async (config: CliConfig, { dryRun = false, ope
             if (await readTextFile(config.subscriptionOutputPath).catch(() => '') !== value) await writeTextFile(config.subscriptionOutputPath, value);
           }
           await commitPorts();
+          await profile.commitQuality();
         } catch (error) {
           if (profileChanged) await writeTextFile(config.surgeConfigPath, previousSurge.toString('utf8'));
           throw error;
@@ -270,6 +276,7 @@ export const syncMihomoToSurge = async (config: CliConfig, { dryRun = false, ope
       await writeTextFile(config.surgeConfigPath, profile.updated);
       if (config.subscriptionOutputPath) await writeTextFile(config.subscriptionOutputPath, `${links.join('\n')}\n`);
       await commitPorts();
+      await profile.commitQuality();
       await reloadSurgeIfEnabled(config, profile.updated);
       return { dryRun: false as const, backupPath, count: nodes.length };
     } catch (error) {
@@ -299,6 +306,7 @@ export const rebuildMihomoSurge = async (config: CliConfig) => {
   await validateSurgeProfile(profile.updated, config.surgeConfigPath);
   const backupPath = await backupSurgeProfile(config);
   await writeTextFile(config.surgeConfigPath, profile.updated);
+  await profile.commitQuality();
   await reloadSurgeIfEnabled(config, profile.updated);
   return { backupPath, count: nodes.length };
 };

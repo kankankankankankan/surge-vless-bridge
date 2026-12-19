@@ -1,6 +1,6 @@
 /**
  * [INPUT]: A packaged application and isolated synthetic subscriptions.
- * [OUTPUT]: Runtime dependency, External sync and native multi-protocol scheduler checks.
+ * [OUTPUT]: Runtime dependency, sync scheduler and node quality opt-in checks.
  * [POS]: Packaged Electron acceptance; all profiles and history stay in temporary storage.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -118,7 +118,15 @@ try {
   const nativeHistory = JSON.parse(await readFile(join(root, 'desktop', 'history.json'), 'utf8'));
   if (nativeHistory[0]?.count !== 5 || nativeHistory[0]?.success !== true) throw new Error('Packaged native sync did not record all protocols.');
 
-  console.log('Packaged scheduler smoke test passed: External and native multi-protocol.');
+  const index = JSON.parse(await readFile(join(root, 'nodes', '.quality-policies.json'), 'utf8'));
+  if (index.policies?.length !== 5) throw new Error('Packaged sync did not index all native policies for quality checks.');
+  const qualityResult = spawnSync(executablePath, [scheduledEntryPath, '--config', configPath, '--quality'], {
+    encoding: 'utf8', timeout: 15_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+  });
+  if (qualityResult.status !== 0 || await readFile(profilePath, 'utf8') !== nativeProfile) {
+    throw new Error('Packaged quality entry did not preserve the profile without opt-in.');
+  }
+  console.log('Packaged scheduler smoke passed: External sync, native protocols, quality opt-in.');
 } finally {
   await rm(root, { recursive: true, force: true });
 }

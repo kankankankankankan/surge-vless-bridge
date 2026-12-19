@@ -1,4 +1,10 @@
 #!/usr/bin/env node
+/**
+ * [INPUT]: LaunchAgent arguments and the current Bridge configuration.
+ * [OUTPUT]: Background subscription sync or node quality updates.
+ * [POS]: No-window entry point for the packaged application.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 
 import { execFile } from 'node:child_process';
 import { dirname, join } from 'node:path';
@@ -8,6 +14,7 @@ import { loadCliConfig } from '../configuration';
 import { syncBridge } from '../engines';
 import { assertRuntimeModeConfirmed } from '../runtime-mode';
 import { recordActivity } from './storage';
+import { runQualityRound } from './quality-run';
 
 const execFileAsync = promisify(execFile);
 
@@ -41,6 +48,16 @@ const main = async () => {
 
   const loaded = await loadCliConfig({ cwd: process.cwd(), configPath });
   assertRuntimeModeConfirmed(loaded.config);
+  if (process.argv.includes('--quality')) {
+    try {
+      const result = await runQualityRound(loaded.config, { background: true });
+      if (result) console.log(`[${new Date().toISOString()}] 节点优选完成，参与 ${result.nodes.length} 个，移出 ${result.nodes.filter(node => node.excluded).length} 个。`);
+    } catch (error) {
+      console.warn(`[${new Date().toISOString()}] ${error instanceof Error ? error.message : '优选未完成。'}`);
+      process.exitCode = 1;
+    }
+    return;
+  }
   const historyPath = join(dirname(configPath), 'desktop', 'history.json');
   const startedAt = new Date().toISOString();
   console.log(`[${startedAt}] Scheduled sync started (${loaded.config.runtimeMode}).`);

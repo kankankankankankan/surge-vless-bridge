@@ -30,7 +30,9 @@ Surge Mac 6.12.0 起原生支持 VLESS。该工具可读取明文 VLESS 或混�
 
 定时任务由当前用户的 macOS LaunchAgent 执行。启用并保存后，即使关闭桌面窗口也会继续按计划同步。
 
-「节点诊断」支持三种运行方式的 TCP/HTTP 与 UDP 检测，延迟显示整数毫秒。Surge 原生使用自身 CLI，旧版缺少 UDP 命令时提示未测试。External/Mihomo 使用本机 SOCKS5 链路，需开启 UDP 转发。
+「定时任务 > 节点优选」可以按订阅安排探活和限量下载测速。确认预览后，持续不可达或低速的节点会移出 Bridge 候选组，达标后自动加回。支持自建 HTTPS 测速 Worker。用法见[桌面指南](docs/desktop-app.zh-CN.md#节点优选)。
+
+「节点诊断」在一次操作中显示 HTTP 延迟、下载速度和 UDP 结果。用「锁定」保护节点在优选时保留，点「解锁」恢复自动筛选。
 
 「策略组」集中选择成员关系，预览后同步生效。「历史与恢复」集中显示日志、备份和维护操作，并可导出不含订阅地址、节点凭据、完整路径和日志正文的诊断摘要。设置页支持快速选择最近的 Surge 配置文件，只改变 Bridge 写入目标，不切换 Surge 活动档案。
 
@@ -64,6 +66,8 @@ GitHub Actions 会在原生 Intel 和 Apple 芯片 runner 上分别构建。Inte
 
 原生模式支持 VLESS、SS、VMess、Trojan、AnyTLS、Hysteria2（含 `hy2://`）、TUIC v4 和 TUIC v5 的链接、Base64 及 Clash YAML/JSON。AnyTLS 转为独立的 `anytls` 策略，保留密码与 TLS 设置。Hysteria 1、SSR 和未知协议显示兼容提示；未映射的传输或重要参数明确报错，并保留该来源上次成功缓存。可在「筛选与兼容」中选择跳过已识别的不兼容节点。
 
+「来源与节点」可按订阅勾选导入协议，并显示上次识别数量。仅需 VLESS 时点击「仅 VLESS」，保存后预览再同步。未选协议不参与参数校验和导入；已有订阅保持全部受支持协议。CLI 使用 `subscriptionOptions` 中的 `protocols` 数组。完整规则及缓存边界见[桌面指南](./docs/desktop-app.zh-CN.md)。
+
 External 与 Mihomo 仍只转换 VLESS，其他协议会提示未导入。本版不支持 V2Ray/Xray `outbounds` 完整 JSON 配置。QUIC 属于传输层；Hysteria2 和 TUIC 各自使用对应协议类型。
 
 参数依据：[AnyTLS](https://manual.nssurge.com/policies/anytls.html)、[Shadowsocks](https://manual.nssurge.com/policies/shadowsocks.html)、[VMess](https://manual.nssurge.com/policies/vmess.html)、[Hysteria2](https://manual.nssurge.com/policies/hysteria2.html)、[TUIC](https://manual.nssurge.com/policies/tuic.html)。
@@ -78,7 +82,7 @@ Example = vless, node.example.com, 443, username=00000000-0000-4000-8000-0000000
 上例为格式示例，域名、用户 ID、公钥和 short-id 均需替换为自己的节点参数。
 
 - TLS 和 Reality 节点均显式写出 `tls=true`；明文节点不添加此项。Reality 本身也隐含 TLS。
-- Surge 的 Reality 固定使用 Chrome ClientHello，分享链接的 `fp` 和 Clash 的 `client-fingerprint` 不会原样保留。
+- Surge Mac 6.13+ 将分享链接的 `fp` 和 Clash 的 `client-fingerprint` 映射为 Surge 支持的指纹，并支持静态 ECH 配置及 Reality `pqv` 验证公钥。见[原生参数说明](./docs/native-parameters.zh-CN.md)。
 - Reality 使用自身握手验证，`skip-cert-verify` 不参与其证书验证。
 - Surge 原生 VLESS 内置 XUDP，无需额外写 `udp-relay=true`。
 - XHTTP `extra` 支持官方客户端填充、上传、请求头与 XMUX 参数。独立下载、未知字段和未映射字段明确报错。

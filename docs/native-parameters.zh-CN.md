@@ -1,6 +1,6 @@
 # Surge 原生转换参数
 
-文档核对日期：2026-11-18。适用于 Surge 原生运行方式。
+文档核对日期为 2026-12-10。适用于 Surge 原生运行方式。
 External 与 Mihomo 继续使用各自的 VLESS 转换边界。
 未安装 Surge CLI 时，预览会说明未执行原生语法校验。
 语法通过只证明配置可加载，真实连接仍取决于服务端和网络。
@@ -15,8 +15,13 @@ External 与 Mihomo 继续使用各自的 VLESS 转换边界。
 | Clash `fingerprint`、URI `pcs`/`pinSHA256` | `server-cert-fingerprint-sha256` | 证书 SHA-256，64 位十六进制；接受冒号分隔输入 |
 | `alpn` | `alpn` | 多项自动加引号，Mac 6.7.0+ |
 | `client-cert` | `client-cert` | 引用现有 `[Keystore]` 项，不导入证书或私钥 |
-| `client-fingerprint`、`fp` | 不生成对应参数 | 显示兼容提示；Surge 使用自身 ClientHello |
+| `client-fingerprint`、`fp` | `client-fingerprint` | Mac 6.13.0+，适用于 TLS over TCP，含 Reality |
+| URI `ech-config`、`ech`，Clash `ech-config` 或 `ech-opts.enable` 和 `ech-opts.config` | `ech-config` | Mac 6.13.0+，接收静态 Base64/Base64URL ECHConfigList 或 ECH CONFIGS PEM |
 | AnyTLS `reuse` | `reuse` | 默认开启，允许显式关闭 |
+
+Chrome、Edge、Android、360 和 QQ 映射为 `chromium-155`。Safari 和 iOS 映射为 `apple-26`。Firefox、Go 和随机指纹映射为 `auto`。QUIC 使用协议自身的指纹。旧版或无法识别版本时，预览提示使用 Surge 默认指纹。
+
+静态 ECH 适用于 TLS 或 QUIC，要求服务器提供匹配的 ECH 配置。ECH 与 Reality 互斥。仅通过 DNS 查询的 ECH 配置无法转换。需要 ECH 或 Reality 签名校验的节点要求 Surge Mac 6.13.0+，低于要求时停止写入并提示更新。
 
 AnyTLS 从 Mac 6.4.3 起支持 v2。协议自带 TLS 和 UDP over TCP。
 桌面设置的「AnyTLS TLS 与连接」提供 SNI、证书校验名称和复用三项覆盖。
@@ -31,6 +36,7 @@ AnyTLS 从 Mac 6.4.3 起支持 v2。协议自带 TLS 和 UDP over TCP。
 `ports` 和 `mport` 均映射为 `port-hopping`。
 两项同时出现时必须表示相同范围；冲突会拒绝转换。
 `hop-interval` 映射为 `port-hopping-interval`。
+部分分享链接将 URI 端口写为 `0`，并把真实端口范围放在 `mport` 或 `ports`。Bridge 使用范围的起始端口生成 Surge 策略，并保留完整的 `port-hopping` 范围。没有有效端口范围的 `:0` 链接仍会被拒绝。
 使用端口跳跃时，Surge 忽略声明中的主端口。
 端口跳跃不能与 `underlying-proxy` 同时使用。
 `fingerprint` 是服务器证书摘要，不能填写 Reality 公钥或浏览器名称。
@@ -40,11 +46,11 @@ AnyTLS 从 Mac 6.4.3 起支持 v2。协议自带 TLS 和 UDP over TCP。
 要求 Surge Mac 6.12.0+。
 保留 RAW、WebSocket、HTTPUpgrade、gRPC、XHTTP、TLS、Reality、Vision 和 Encryption。
 用户 ID 接受标准 UUID 或 1～30 字节的字符串。
-Reality 使用 Chrome ClientHello，`client-fingerprint: ios` 不会生成 iOS 指纹。
+Mac 6.13.0+ 将 Reality 分享链接 `pqv` 或 Clash `reality-opts.mldsa65-verify` 转为 `reality-mldsa65-verify`，用于验证服务端 ML-DSA-65 签名。
 公钥和证书指纹分开转换；Reality 不使用普通证书固定参数。
 gRPC 保留 service name、authority 和 multi 模式。
-链接未指定 ALPN 时，gRPC 默认 h2，XHTTP 保留自动协商。
-来源显式设置的 ALPN 始终保留。
+Mac 6.13.0+ 按传输和指纹协商隐式 ALPN，并保留显式 ALPN。
+在较旧的 Surge 上，Bridge 沿用原有 ALPN 转换行为。
 
 ### XHTTP extra
 
@@ -74,7 +80,7 @@ GET 上传、请求头上传和 Cookie 上传要求 `packet-up`。
 
 每节点显式 `ip-version` 和 `tfo` 优先于软件默认值。
 无显式选择时继续使用既有 IPv4 优先策略和软件 TFO 开关。
-ECN 对普通 TCP 协议无效；不默认对 AnyTLS 开启。
+Surge Mac 6.13.0 起在 macOS 15+ 上支持 TCP 代理 ECN。Bridge 仅在来源显式配置时写入 `ecn`。
 `block-quic=adaptive` 要求 Mac 6.11.0+。
 Mac 6.12.0 的 `dns-follow-interface` 同样适用于加密 DNS。
 iOS 专用的 `hybrid` 未加入 macOS 转换。

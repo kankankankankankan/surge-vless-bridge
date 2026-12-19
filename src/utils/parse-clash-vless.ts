@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Clash YAML/JSON and runtime-specific subscription options.
- * [OUTPUT]: VLESS links, or supported native protocol links for Surge native mode.
+ * [OUTPUT]: Protocol counts and selected links, validated only after protocol selection.
  * [POS]: Structured subscription adapter with explicit incompatible-field reporting.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -8,14 +8,18 @@ import { isAlias, isScalar, parseDocument, Scalar, visit } from 'yaml';
 import { SubscriptionError } from './subscription-error';
 import { clashNativeProxyToLink } from '../native/clash';
 import { parseNativeProxy, proxyProtocolLabel, supportsNativeProtocol, UnsupportedNativeNodeError } from '../native/proxy';
-import { normalizeCertificateFingerprint } from '../native/tls';
+import { clashEchConfig, nativeVlessTlsParameters, normalizeCertificateFingerprint } from '../native/tls';
 import { nativePolicyParameters } from '../native/parameters';
+import type { SubscriptionProtocol } from '../types/cli-config';
+import { acceptsSubscriptionProtocol, subscriptionProtocol } from './subscription-options';
 
 export type SubscriptionParseOptions = {
   skipUnsupported?: boolean;
   onSkipped?: (reason: string) => void;
   native?: boolean;
   onNotice?: (message: string) => void;
+  protocols?: SubscriptionProtocol[];
+  onProtocol?: (type: string) => void;
 };
 
 class UnsupportedNodeError extends SubscriptionError {}
@@ -63,10 +67,13 @@ const clashProxyToVless = (proxy: Record<string, unknown>, index: number, native
     params.set('encryption', string(proxy.encryption) || 'none');
     if (proxy.fingerprint) params.set('pcs', normalizeCertificateFingerprint(proxy.fingerprint));
     if (proxy['name-cert-verify']) params.set('vcn', string(proxy['name-cert-verify']));
+    const ech = clashEchConfig(proxy);
+    if (ech) params.set('ech-config', ech);
   }
-  for (const key of ['ech-opts', 'shadow-tls-opts', 'restls-opts', 'jls-opts']) {
+  for (const key of ['shadow-tls-opts', 'restls-opts', 'jls-opts']) {
     if (Object.keys(record(proxy[key])).length) unsupported(`暂不支持 ${key}。`);
   }
+  if (!native && (Object.keys(record(proxy['ech-opts'])).length || proxy['ech-config'] !== undefined)) unsupported('暂不支持 ech-opts。');
   if (enabled(record(proxy.smux).enabled)) unsupported('暂不支持 smux。');
 
   const network = string(proxy.network).toLowerCase() || 'tcp';
@@ -111,6 +118,12 @@ const clashProxyToVless = (proxy: Record<string, unknown>, index: number, native
   }
 
   const reality = record(proxy['reality-opts']);
+  const pqv = reality['mldsa65-verify'] ?? reality.mldsa65Verify ?? reality.pqv ?? proxy['reality-mldsa65-verify'];
+  if (pqv !== undefined) {
+    if (!native) unsupported('暂不支持 Reality ML-DSA-65 验证。');
+    if (typeof pqv !== 'string' || !pqv) fail('Reality pqv 必须是非空字符串。');
+    params.set('pqv', string(pqv));
+  }
   const publicKey = string(reality['public-key']);
   if (proxy['reality-opts'] !== undefined && !publicKey) fail('Reality 缺少 public-key。');
   if (publicKey) {
@@ -181,6 +194,9 @@ export const parseClashVlessNodes = (raw: string, options: SubscriptionParseOpti
     const proxy = record(entry);
     try {
       const type = string(proxy.type).toLowerCase();
+      const protocol = subscriptionProtocol(`${type}://node`);
+      options.onProtocol?.(protocol);
+      if (!acceptsSubscriptionProtocol(protocol, options.protocols)) return [];
       if (type !== 'vless') {
         if (!options.native || !supportsNativeProtocol(`${type}://node`)) {
           options.onNotice?.(`Clash 第 ${index + 1} 个节点：当前运行方式尚未映射 ${proxyProtocolLabel(`${type}://node`)}，此节点未导入。`);
@@ -191,7 +207,7 @@ export const parseClashVlessNodes = (raw: string, options: SubscriptionParseOpti
         return [link];
       }
       const link = clashProxyToVless(proxy, index, options.native);
-      if (options.native && proxy['client-fingerprint']) options.onNotice?.(`Clash 第 ${index + 1} 个节点：Surge 原生使用自身 TLS 指纹，订阅的自定义指纹不参与转换。`);
+      if (options.native) nativeVlessTlsParameters(new URL(link).searchParams);
       return [link];
     } catch (error) {
       if (!options.skipUnsupported || !(error instanceof UnsupportedNodeError || error instanceof UnsupportedNativeNodeError)) throw error;

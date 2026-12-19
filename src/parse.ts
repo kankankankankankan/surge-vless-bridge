@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Remote or data URL responses, shared URI detection and Clash parser options.
- * [OUTPUT]: Runtime-supported links, bounded transient retries and credential-safe download errors.
+ * [OUTPUT]: Protocol discovery, selected runtime-supported links and safe download errors.
  * [POS]: Download and format-detection boundary used by all runtime modes.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -12,6 +12,8 @@ import { parseProxyLinkList } from './utils/decode-subscription';
 import { ProxyAgent } from 'undici';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseNativeProxy, proxyProtocolLabel, supportsNativeProtocol, UnsupportedNativeNodeError } from './native/proxy';
+import { acceptsSubscriptionProtocol, subscriptionProtocol } from './utils/subscription-options';
+import { nativeVlessTlsParameters } from './native/tls';
 
 const SUBSCRIPTION_TIMEOUT_MS = 15_000;
 const TRANSIENT_HTTP = new Set([502, 503, 504, 520, 521, 522, 523, 524]);
@@ -57,8 +59,11 @@ export const parseSubscriptionNodes = (raw: string, options: SubscriptionParseOp
   if (entries) {
     let skipped = 0;
     const nodes = [...new Set(entries.flatMap((line, index) => {
+      const protocol = subscriptionProtocol(line);
+      options.onProtocol?.(protocol);
+      if (!acceptsSubscriptionProtocol(protocol, options.protocols)) return [];
       if (/^vless:\/\//i.test(line)) {
-        if (options.native && new URL(line).searchParams.has('fp')) options.onNotice?.(`第 ${index + 1} 个节点：Surge 原生使用自身 TLS 指纹，订阅的自定义指纹不参与转换。`);
+        if (options.native) nativeVlessTlsParameters(new URL(line).searchParams);
         return [line];
       }
       if (!options.native || !supportsNativeProtocol(line)) {

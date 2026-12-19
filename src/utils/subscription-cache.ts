@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Runtime-specific source URLs, normalized proxy links and parser diagnostics.
- * [OUTPUT]: Private atomic snapshots, public source status and source-removal pruning.
+ * [OUTPUT]: Private snapshots with protocol coverage, safe source counts and pruning.
  * [POS]: Cache boundary keeps native multi-protocol snapshots separate from VLESS backends.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -8,7 +8,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmod, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import type { CliConfig } from '../types/cli-config';
+import type { CliConfig, SubscriptionProtocol } from '../types/cli-config';
+import { normalizeSubscriptionProtocols } from './subscription-options';
 import { parseVlessNode } from './parse-vless-node';
 import { parseNativeProxy } from '../native/proxy';
 
@@ -23,8 +24,10 @@ export type SubscriptionStatus = {
   skippedCount?: number;
   skippedReasons?: string[];
   notices?: string[];
+  protocolCounts?: Record<string, number>;
+  protocolFilteredCount?: number;
 };
-type CacheEntry = SubscriptionStatus & { version: 1; nodes: string[] };
+type CacheEntry = SubscriptionStatus & { version: 1; nodes: string[]; protocols?: SubscriptionProtocol[] };
 const directory = (config: CliConfig) => join(config.outputDir, '.subscription-cache');
 const key = (config: CliConfig, url: string) => createHash('sha256')
   .update(JSON.stringify([url, Object.entries(config.requestHeaders).sort(([a], [b]) => a.localeCompare(b)),
@@ -41,6 +44,9 @@ export const readSubscriptionCache = async (config: CliConfig, url: string): Pro
       return readFile(file({ ...config, runtimeMode: 'external' }, url), 'utf8');
     });
     const entry = JSON.parse(text) as CacheEntry;
+    if (entry.protocols !== undefined) entry.protocols = normalizeSubscriptionProtocols(entry.protocols);
+    if (entry.protocolCounts && (typeof entry.protocolCounts !== 'object' || Array.isArray(entry.protocolCounts) ||
+      Object.entries(entry.protocolCounts).some(([type, count]) => !/^[a-z][a-z0-9+.-]*$/.test(type) || !Number.isSafeInteger(count) || count < 0))) return;
     if (entry.version !== 1 || !Array.isArray(entry.nodes) || !entry.nodes.every(node => typeof node === 'string') ||
         !['fresh', 'cached', 'failed'].includes(entry.state) || !Number.isFinite(Date.parse(entry.checkedAt)) ||
         (entry.lastSuccessAt !== undefined && !Number.isFinite(Date.parse(entry.lastSuccessAt))) ||

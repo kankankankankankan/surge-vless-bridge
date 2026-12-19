@@ -6,7 +6,7 @@
  */
 import { createHash } from 'node:crypto';
 import { SubscriptionError } from '../utils/subscription-error';
-import { normalizeCertificateFingerprint, validateTlsName } from './tls';
+import { compatibleNativeTlsParameters, nativeTlsParameters, normalizeCertificateFingerprint, validateTlsName } from './tls';
 import { nativePolicyKeys, nativePolicyParameters } from './parameters';
 
 export type NativeProxyNode = {
@@ -72,7 +72,7 @@ export const parseNativeProxy = (link: string, index: number, onNotice?: (messag
     if (scheme === 'vmess' && !link.slice(8).includes('@')) {
       vmess = JSON.parse(decodeBase64Text(link.slice(8).split('#')[0]!));
       if (!vmess || Array.isArray(vmess) || typeof vmess !== 'object') fail('VMess JSON 格式无效。');
-      const keys = new Set(['v', 'ps', 'add', 'port', 'id', 'aid', 'scy', 'tls', 'sni', 'net', 'type', 'host', 'path', 'alpn', 'fp', 'allowInsecure', 'pcs', 'vcn']);
+      const keys = new Set(['v', 'ps', 'add', 'port', 'id', 'aid', 'scy', 'tls', 'sni', 'net', 'type', 'host', 'path', 'alpn', 'fp', 'client-fingerprint', 'ech-config', 'allowInsecure', 'pcs', 'vcn']);
       nativePolicyKeys.forEach(key => keys.add(key));
       keys.add('client-cert');
       if (Object.keys(vmess!).some(key => !keys.has(key))) unsupported('VMess JSON 存在尚未映射的参数。');
@@ -87,10 +87,11 @@ export const parseNativeProxy = (link: string, index: number, onNotice?: (messag
     } else {
       url = new URL(link);
     }
+    const q = url!.searchParams;
     const host = url!.hostname.replace(/^\[(.+)\]$/, '$1');
     const port = Number(url!.port || '443');
-    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) fail('缺少有效的服务器或端口。');
-    const q = url!.searchParams;
+    const allowsZeroPort = ['hysteria2', 'tuic', 'tuic-v5'].includes(scheme) && Boolean(q.get('mport') || q.get('ports'));
+    if (!host || !Number.isInteger(port) || port < (allowsZeroPort ? 0 : 1) || port > 65535) fail('缺少有效的服务器或端口。');
     for (const key of ['insecure', 'allowInsecure', 'reuse', 'tls', 'udp']) {
       if (q.has(key) && !['true', 'false', '0', '1'].includes(q.get(key)!)) fail('布尔参数格式无效。');
     }
@@ -179,7 +180,11 @@ export const parseNativeProxy = (link: string, index: number, onNotice?: (messag
       const verifyName = vmess?.vcn || q.get('vcn') || q.get('server-cert-verify-name');
       if (verifyName) set('server-cert-verify-name', validateTlsName(verifyName, '证书校验名称'));
       set('client-cert', vmess?.['client-cert'] || q.get('client-cert'));
-      if (q.has('fp') || q.has('fingerprint') || vmess?.fp) onNotice?.(`第 ${index + 1} 个节点：Surge 原生使用自身 TLS 指纹，订阅的自定义指纹不参与转换。`);
+    }
+    const quic = ['hysteria2', 'tuic', 'tuic-v5'].includes(scheme);
+    Object.assign(parameters, nativeTlsParameters(vmess ?? q, { tls: tlsEnabled && scheme !== 'ss', quic }));
+    if (quic && (q.has('fp') || q.has('client-fingerprint'))) {
+      onNotice?.(`第 ${index + 1} 个节点：QUIC 使用协议自身的 TLS 指纹。`);
     }
 
     if (scheme === 'vmess' || scheme === 'trojan') {
@@ -196,6 +201,7 @@ export const parseNativeProxy = (link: string, index: number, onNotice?: (messag
         if (hostHeader) set('ws-headers', `Host:${hostHeader}`);
       }
     }
+    let serverPort = port;
     if (scheme === 'hysteria2' || scheme === 'tuic' || scheme === 'tuic-v5') {
       const normalizePorts = (value: string) => value.replace(/,/g, ';').replace(/:/g, '-');
       if (q.get('mport') && q.get('ports') && normalizePorts(q.get('mport')!) !== normalizePorts(q.get('ports')!)) fail('ports 与 mport 不一致，请保留一个端口范围。');
@@ -208,6 +214,7 @@ export const parseNativeProxy = (link: string, index: number, onNotice?: (messag
             && (values.length === 1 || values[0]! <= values[1]!);
         })) fail('port-hopping 格式无效。');
         set('port-hopping', normalized);
+        if (serverPort === 0) serverPort = Number(normalized.split(';')[0]!.split('-')[0]);
       }
       const interval = q.get('hop-interval');
       if (interval) set('port-hopping-interval', integer(interval, 1, 'hop-interval'));
@@ -224,7 +231,7 @@ export const parseNativeProxy = (link: string, index: number, onNotice?: (messag
       }
     }
     const known = new Set(scheme === 'ss' ? ['plugin', 'udp'] :
-      ['sni', 'peer', 'serverName', 'insecure', 'allowInsecure', 'alpn', 'pinSHA256', 'pcs', 'vcn', 'server-cert-verify-name', 'client-cert', 'fp', 'fingerprint', 'security', 'tls']);
+      ['sni', 'peer', 'serverName', 'insecure', 'allowInsecure', 'alpn', 'pinSHA256', 'pcs', 'vcn', 'server-cert-verify-name', 'client-cert', 'fp', 'client-fingerprint', 'ech', 'ech-config', 'fingerprint', 'security', 'tls']);
     const protocolKeys: Record<string, string[]> = {
       ss: [], vmess: ['alterId', 'aid', 'encryption', 'type', 'path', 'host'],
       trojan: ['type', 'path', 'host'], anytls: ['reuse', 'udp'],
@@ -241,15 +248,17 @@ export const parseNativeProxy = (link: string, index: number, onNotice?: (messag
     // Validate escaping before caching; failures must never replace a successful snapshot.
     Object.values(parameters).forEach(quoteSurgeValue);
     quoteSurgeValue(host);
-    return { type: scheme as NativeProxyNode['type'], tag, server: host, server_port: port, uuid, parameters };
+    return { type: scheme as NativeProxyNode['type'], tag, server: host, server_port: serverPort, uuid, parameters };
   } catch (error) {
     if (error instanceof SubscriptionError) throw error;
     return fail('节点链接、编码或必要参数格式无效。');
   }
 };
 
-export const buildNativeProxyLine = (nodeName: string, node: NativeProxyNode, tcpFastOpen: boolean, udpRelay: boolean) => {
-  const parameters = { ...node.parameters };
+export const buildNativeProxyLine = (nodeName: string, node: NativeProxyNode, tcpFastOpen: boolean, udpRelay: boolean,
+  supportsSurge613 = false, onNotice?: (message: string) => void,
+) => {
+  const parameters = { ...compatibleNativeTlsParameters(node.parameters, supportsSurge613, onNotice) };
   if (tcpFastOpen && parameters.tfo === undefined) parameters.tfo = 'true';
   if (node.type === 'ss' && udpRelay) parameters['udp-relay'] = 'true';
   parameters['ip-version'] ??= 'prefer-v4';

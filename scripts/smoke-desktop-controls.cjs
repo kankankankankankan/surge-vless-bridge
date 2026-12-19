@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Built renderer, preload and isolated IPC fixtures.
- * [OUTPUT]: Interaction assertions and optional screenshots across themes and widths.
+ * [OUTPUT]: Protocol and node quality flows, interaction assertions and responsive screenshots.
  * [POS]: Desktop acceptance check; never operates on user subscriptions or services.
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -36,6 +36,12 @@ const state = {
   ],
   backups: [], history: [], profiles: [], policyGroups: [], schedulerLog: '',
   schedule: { enabled: false, kind: 'interval', intervalHours: 12, hour: 8, minute: 0, runAtLoad: false },
+  quality: {
+    runnable: true, enabled: false, canEnable: false, nodes: [],
+    lockableNodes: [{ name: 'HK 香港 02', id: 'fixture-lock', locked: false }],
+    sources: [{ id: 'source-a', name: '主订阅' }, { id: 'source-b', name: '备用订阅' }],
+    settings: { probeHours: 6, speedHours: 24, minimumMbps: 5, sources: ['source-a', 'source-b'] },
+  },
   environment: { managedSingBoxPath: '/tmp/bridge-fixture/sing-box', managedMihomoPath: '/tmp/bridge-fixture/mihomo',
     singBox: { ...dependency, currentVersion: '1.14.4' }, mihomo: dependency,
     mihomoService: { installed: true, loaded: true, running: true, controllerReady: true, serviceMatchesConfig: true, pid: 12345 }, controllerSecretConfigured: true },
@@ -68,7 +74,7 @@ const assertThemeContrast = async label => {
     const rgb = value => value.match(/[\\d.]+/g).map(Number);
     const luminance = values => values.slice(0,3).map(v=>v/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4).reduce((sum,v,i)=>sum+v*[.2126,.7152,.0722][i],0);
     const failures = [];
-    for (const el of document.querySelectorAll('#page-subtitle, .view.active .section-heading p, .view.active .field-help, .view.active .engine-switch-option small, .view.active .appearance-control button, .view.active input[type="text"], .view.active select, .topbar-actions .button, .preview-sheet p, .preview-footer > span')) {
+    for (const el of document.querySelectorAll('#page-subtitle, .view.active .section-heading p, .view.active .field-help, .view.active .engine-switch-option small, .view.active .appearance-control button, .view.active input[type="text"], .view.active select, .view.active .source-protocol-actions button, .view.active .source-protocol-choices span, .view.active .source-protocol-choices small, .view.active .source-protocols legend, .topbar-actions .button, .preview-sheet p, .preview-footer > span')) {
       if (!el.getClientRects().length || el.disabled) continue;
       let parent = el, background;
       while (parent) {
@@ -123,10 +129,28 @@ const assertSpinnerMoves = async label => {
   ipcMain.handle('desktop:inspect-policy-groups', () => []);
   ipcMain.handle('desktop:check-mihomo-update', () => dependency);
   ipcMain.handle('desktop:check-sing-box-update', () => state.environment.singBox);
-  ipcMain.handle('desktop:preview-source-filters', (_event, { options }) => ({ available: true, total: 3, matched: options.include ? 2 : 3, skipped: 0 }));
+  ipcMain.handle('desktop:preview-source-filters', (_event, { options }) => ({ available: true, total: 3,
+    matched: state.config.runtimeMode === 'surge-native' && options.protocols
+      ? ['vless', 'vmess', 'anytls'].filter(type => options.protocols.includes(type)).length : options.include ? 2 : 3,
+    skipped: 0, protocolCounts: state.config.runtimeMode === 'surge-native' ? { vless: 1, vmess: 1, anytls: 1 } : { vless: 3 }, requiresRefresh: false }));
   ipcMain.handle('desktop:save-sources', (_event, value) => { saved = value; Object.assign(state.config, value); return state; });
   ipcMain.handle('desktop:save-settings', (_event, value) => { Object.assign(state.config, value); return state; });
   ipcMain.handle('desktop:confirm', () => true);
+  ipcMain.handle('desktop:run-quality', async (event, command) => {
+    if (command.action === 'preview') {
+      assert.equal(command.settings.workerOrigin, 'https://speed.example.com');
+      assert.deepEqual(command.settings.sources, ['source-a']);
+      event.sender.send('desktop:quality-progress', { phase: 'download', complete: 1, total: 2 });
+      await wait(300);
+      Object.assign(state.quality, { settings: command.settings, testedAt: Date.now(), canEnable: true,
+        nodes: [{ name: 'HK 示例节点', record: { reachable: true, latencyMs: 14, mbps: 2.1, excluded: 'slow' }, excluded: true, protectedBy: [] }] });
+    } else if (command.action === 'enable') {
+      state.quality.enabled = true;
+    } else {
+      state.quality.enabled = false;
+    }
+    return state.quality;
+  });
   ipcMain.handle('desktop:switch-engine', async (_event, targetMode) => {
     await wait(1100);
     state.config.runtimeMode = targetMode;
@@ -135,7 +159,14 @@ const assertSpinnerMoves = async label => {
   ipcMain.handle('desktop:diagnose-node', async (_event, node) => {
     diagnosed.push(node); await wait(300);
     const part = { success: true, skipped: false, detail: '测试通过', target: 'fixture.invalid', latencyMs: 12.6 };
-    return { testedAt: new Date().toISOString(), tcp: part, udp: node.port === 2082 ? { ...part, success: false, detail: '等待 DNS 响应超时' } : part };
+    return { testedAt: new Date().toISOString(), tcp: part,
+      udp: node.port === 2082 ? { ...part, success: false, detail: '等待 DNS 响应超时' } : part,
+      download: { status: 'passed', mbps: 18.5, detail: '18.5 Mbps' } };
+  });
+  ipcMain.handle('desktop:set-quality-lock', (_event, { id, locked }) => {
+    assert.equal(id, 'fixture-lock');
+    state.quality.lockableNodes[0].locked = locked;
+    return state.quality;
   });
   await app.whenReady();
   nativeTheme.themeSource = 'dark';
@@ -184,12 +215,40 @@ const assertSpinnerMoves = async label => {
   assert.equal(await evaluate(`document.querySelectorAll('.diagnostic-outcome.status-warning').length`), 1);
   const diagnosticText = await evaluate(`document.querySelector('#diagnostic-list').textContent`);
   assert.match(diagnosticText, /通过 · 13 ms/);
+  assert.match(diagnosticText, /18\.5 Mbps/);
+  assert.match(diagnosticText, /UDP 失败/);
   assert.doesNotMatch(diagnosticText, /12\.6/);
+  await click('[data-node-lock="fixture-lock"]');
+  await until(`document.querySelector('[data-node-lock="fixture-lock"]').getAttribute('aria-pressed') === 'true' && !document.querySelector('[data-node-lock="fixture-lock"]').disabled`);
+  assert.equal(await evaluate(`document.querySelector('[data-node-lock="fixture-lock"]').textContent`), '解锁');
+  await click('[data-node-lock="fixture-lock"]');
+  await until(`document.querySelector('[data-node-lock="fixture-lock"]').getAttribute('aria-pressed') === 'false' && !document.querySelector('[data-node-lock="fixture-lock"]').disabled`);
+  await click('#diagnostics-nav');
   await evaluate(`document.querySelector('#node-diagnostics').scrollIntoView({block:'start',behavior:'instant'})`);
   await wait(150);
   await screenshot('diagnostics-1180.png');
+  window.setContentSize(720, 680);
+  assert.ok(await evaluate(`Array.from(document.querySelectorAll('#diagnostic-list .diagnostic-node-row')).every(row => row.scrollWidth <= row.clientWidth + 1)`));
+  await screenshot('diagnostics-720.png');
+  window.setContentSize(1180, 780);
+  await click('[data-view="schedule"]');
+  await input('#quality-worker', 'https://speed.example.com');
+  await click('#quality-sources input[value="source-b"]');
+  await click('#quality-preview');
+  await until(`document.querySelector('#quality-message').textContent.includes('正在下载测速 1 / 2')`);
+  assert.equal(await evaluate(`document.querySelector('#quality-stop').disabled`), false);
+  await until(`!document.querySelector('#quality-enable').disabled && !document.querySelector('#quality-enable').classList.contains('hidden')`);
+  await click('#quality-view-results');
+  await until(`document.querySelector('#quality-result-list').textContent.includes('拟移出 · 连续低速')`);
+  await screenshot('quality-preview.png');
+  await click('#quality-open-settings');
+  await click('#quality-enable');
+  await until(`document.querySelector('#quality-status').textContent === '后台已启用'`);
+  await click('#quality-pause');
+  await until(`document.querySelector('#quality-status').textContent === '未启用'`);
   await click('[data-view="sources"]');
   assert.equal(await evaluate(`document.querySelector('.main-content').scrollTop`), 0);
+  assert.equal(await evaluate(`document.querySelectorAll('[data-source-protocol]').length`), 0, 'External backends do not offer unsupported protocols');
   await input('[data-source-option="include"][data-source-index="0"]', 'HK');
   await click('[data-source-option="skipUnsupported"][data-source-index="0"]');
   await click('[data-source-option="enabled"][data-source-index="1"]');
@@ -270,6 +329,10 @@ const assertSpinnerMoves = async label => {
         const centers = await evaluate(`Array.from(document.querySelectorAll('.topbar-actions .button')).map(button=>{const r=button.getBoundingClientRect(); const children=Array.from(button.children).map(el=>el.getBoundingClientRect()); return Math.abs((Math.min(...children.map(r=>r.top))+Math.max(...children.map(r=>r.bottom)))/2-(r.top+r.bottom)/2);})`);
         assert.ok(centers.every(offset => offset < 2), 'Toolbar content must remain vertically centered');
         if (view === 'schedule') {
+          await evaluate(`document.querySelector('#quality-form').scrollIntoView({block:'center',behavior:'instant'})`);
+          assert.ok(await evaluate(`(() => { const el=document.querySelector('#quality-form .section-block'); return el.scrollWidth<=el.clientWidth; })()`), `Quality settings must fit ${width}px`);
+          await screenshot(`quality-settings-${width}.png`);
+          await evaluate(`document.querySelector('.main-content').scrollTop=0`);
           await click('#schedule-enabled');
           await evaluate(`document.querySelector('#schedule-interval-preset').value='custom';document.querySelector('#schedule-interval-preset').dispatchEvent(new Event('change',{bubbles:true}))`);
           assert.ok(await evaluate(`(() => { const select=document.querySelector('#schedule-interval-preset').getBoundingClientRect(); const hours=document.querySelector('#schedule-interval-custom').getBoundingClientRect(); const container=document.querySelector('.interval-controls'); return Math.abs((select.top+select.bottom)/2-(hours.top+hours.bottom)/2)<2 && hours.left>select.right && container.scrollWidth<=container.clientWidth; })()`), `Custom hours must stay beside the preset without overflow at ${width}px`);
@@ -364,14 +427,41 @@ const assertSpinnerMoves = async label => {
   await until(`document.querySelector('#anytls-sni-0').value === '' && !document.querySelector('#settings-form button[type="submit"]').disabled`);
   assert.deepEqual(state.config.anytlsSniOverrides, []);
   await click('[data-view="sources"]');
-  assert.match(await evaluate(`document.querySelector('#source-protocol-hint').textContent`), /AnyTLS.*Hysteria2.*TUIC/);
+  assert.match(await evaluate(`document.querySelector('#source-protocol-hint').textContent`), /仅 VLESS/);
   assert.equal(await evaluate(`document.querySelector('#direct-node-title').textContent`), '直接代理节点');
+  assert.equal(await evaluate(`document.querySelectorAll('[data-source-protocols="0"] input:checked').length`), 7);
+  await until(`document.querySelector('[data-source-protocols="0"] [data-protocol-count="vmess"]').textContent==='1 个'`);
+  for (const theme of ['light', 'dark']) {
+    await click(`[data-appearance="${theme}"]`);
+    for (const width of [1180, 720]) {
+      window.setContentSize(width, width === 720 ? 680 : 780);
+      await wait(120);
+      await evaluate(`document.querySelector('[data-source-protocols="0"]').scrollIntoView({block:'center',behavior:'instant'});document.querySelector('#toast').classList.remove('show')`);
+      await assertThemeContrast(`${theme} protocol selection ${width}`);
+      await screenshot(`protocol-selection-${theme}-${width}.png`);
+    }
+  }
+  await click('[data-appearance="light"]');
+  await click('[data-protocol-preset="vless"][data-source-index="0"]');
+  await until(`document.querySelector('[data-source-filter-preview="0"]').textContent.includes('1 / 3')`);
+  assert.equal(await evaluate(`document.querySelectorAll('[data-source-protocols="0"] input:checked').length`), 1);
+  await click('[data-source-protocol="vless"][data-source-index="0"]');
+  await until(`document.querySelector('[data-protocol-summary="0"]').textContent.includes('未选择协议')`);
+  await click('[data-protocol-preset="all"][data-source-index="0"]');
+  await click('[data-source-protocol="vmess"][data-source-index="0"]');
+  await evaluate(`document.querySelector('#sources-form').requestSubmit()`);
+  await until(`document.querySelector('#loading-cover').classList.contains('hidden') && !document.querySelector('#sources-form button[type="submit"]').disabled`);
+  assert.equal(saved.subscriptionOptions[0].protocols.includes('vmess'), false);
+  assert.equal(saved.subscriptionOptions[0].protocols.includes('vless'), true);
+  assert.equal(await evaluate(`document.querySelector('[data-source-protocol="vmess"][data-source-index="0"]').checked`), false);
   await evaluate(`document.querySelector('#subscription-statuses details').open=true`);
   for (const width of [1180, 720]) {
     window.setContentSize(width, width === 720 ? 680 : 780);
     await evaluate(`document.querySelector('#subscription-statuses').scrollIntoView({block:'center',behavior:'instant'})`);
     await wait(120);
     assert.ok(await evaluate(`(() => {const el=document.querySelector('#view-sources');return el.scrollWidth<=el.clientWidth})()`), 'Native source details must not overflow');
+    const clipped = await evaluate(`Array.from(document.querySelectorAll('.source-protocol-choices label, .source-protocol-actions button')).filter(el=>el.getClientRects().length).filter(el=>{const r=el.getBoundingClientRect();return r.left<0||r.right>innerWidth}).map(el=>el.textContent)`);
+    assert.deepEqual(clipped, [], 'Protocol controls must fit at each width');
     await screenshot(`native-sources-${width}.png`);
   }
   window.setContentSize(1180, 780);

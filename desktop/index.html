@@ -1,7 +1,7 @@
 <!doctype html>
 <!--
   [INPUT]: Theme initialization, preload IPC and packaged engine artwork.
-  [OUTPUT]: Desktop navigation, runtime protocol hints, per-node AnyTLS TLS/reuse and operation dialogs.
+  [OUTPUT]: Desktop navigation, runtime controls, node quality and operation dialogs.
   [POS]: Renderer document; app.js supplies business state, theme.js owns appearance.
   [PROTOCOL]: Update this header on change, then check AGENTS.md
 -->
@@ -237,12 +237,19 @@
               <input id="diagnostic-search" type="text" placeholder="筛选节点名称" />
               <button id="diagnostic-select-all" class="text-button" type="button">全选当前列表</button>
               <button id="diagnostic-clear" class="text-button" type="button">清空选择</button>
-              <button id="diagnose-node" class="button secondary" type="button"><i data-lucide="activity"></i><span>检测所选</span></button>
+              <button id="diagnose-node" class="button secondary" type="button"><i data-lucide="activity"></i><span>测速所选</span></button>
               <button id="diagnostic-stop" class="button secondary hidden" type="button">停止后续检测</button>
             </div>
             <p id="diagnostic-empty" class="form-meta hidden">同步节点后可检测。</p>
             <p id="diagnostic-progress" class="form-meta" role="status" aria-live="polite"></p>
             <div id="diagnostic-list" class="diagnostic-list"></div>
+            <div id="quality-results" class="quality-results hidden">
+              <div class="section-heading">
+                <div><h3>优选结果</h3><p id="quality-results-summary"></p></div>
+                <button type="button" id="quality-open-settings" class="text-button">优选设置</button>
+              </div>
+              <div id="quality-result-list" class="quality-result-list"></div>
+            </div>
           </section>
 
         </section>
@@ -332,16 +339,45 @@
               <label class="checkbox-row"><input id="schedule-run-at-load" type="checkbox" /><span>Mac 登录后执行一次</span></label>
             </section>
 
-            <section class="section-block">
-              <div class="section-heading"><div><h2>定时任务日志</h2><p id="schedule-description">当前未启用</p></div></div>
-              <pre id="scheduler-log" class="log-view">暂无日志</pre>
-            </section>
-
             <div class="form-actions">
-              <button id="disable-schedule" type="button" class="button danger-quiet"><i data-lucide="calendar-x"></i><span>停用任务</span></button>
-              <button type="submit" class="button primary" data-requires-engine><i data-lucide="calendar-check"></i><span>保存定时任务</span></button>
+              <button id="disable-schedule" type="button" class="button danger-quiet"><i data-lucide="calendar-x"></i><span>停用同步</span></button>
+              <button type="submit" class="button primary" data-requires-engine><i data-lucide="calendar-check"></i><span>保存同步设置</span></button>
             </div>
           </form>
+          <form id="quality-form" class="form-layout narrow hidden">
+            <section class="section-block">
+              <div class="section-heading">
+                <div><h2>节点优选</h2><p>连续两轮不可达或低于门槛才移出候选，恢复后自动加回。</p></div>
+                <span id="quality-status" class="form-meta"></span>
+              </div>
+              <fieldset id="quality-fields" class="quality-fields">
+                <div class="field-grid quality-grid">
+                  <label class="field"><span>探活间隔</span><span class="number-suffix"><input id="quality-probe-hours" type="number" min="1" max="168" step="1" required /><span>小时</span></span></label>
+                  <label class="field"><span>测速间隔</span><span class="number-suffix"><input id="quality-speed-hours" type="number" min="1" max="720" step="1" required /><span>小时</span></span></label>
+                  <label class="field"><span>最低下载速度</span><span class="number-suffix"><input id="quality-minimum" type="number" min="0.1" max="500" step="0.1" required /><span>Mbps</span></span></label>
+                </div>
+                <label class="field"><span>自定义测速源</span><input id="quality-worker" type="url" placeholder="留空使用 Cloudflare" />
+                  <small class="field-help">支持按路径指定字节数的 HTTPS Worker。每节点每轮下载样本最多 4 MiB。</small>
+                </label>
+                <div class="field"><span id="quality-sources-label">参与来源</span><div id="quality-sources" class="quality-sources" role="group" aria-labelledby="quality-sources-label"></div></div>
+              </fieldset>
+              <p id="quality-message" class="form-meta" role="status" aria-live="polite"></p>
+              <progress id="quality-progress" class="quality-progress hidden" aria-label="节点优选进度"></progress>
+              <div class="button-row quality-actions">
+                <button id="quality-preview" class="button secondary" type="submit"><span>运行预览</span></button>
+                <button id="quality-stop" class="button secondary hidden" type="button">停止检测</button>
+                <button id="quality-view-results" class="button secondary hidden" type="button">查看结果</button>
+                <button id="quality-enable" class="button primary hidden" type="button">启用自动优选</button>
+                <button id="quality-pause" class="button danger-quiet hidden" type="button">暂停并恢复全部</button>
+              </div>
+            </section>
+          </form>
+          <div class="form-layout narrow schedule-log-panel">
+            <section class="section-block">
+              <div class="section-heading"><div><h2>同步日志</h2><p id="schedule-description">当前未启用</p></div></div>
+              <pre id="scheduler-log" class="log-view">暂无日志</pre>
+            </section>
+          </div>
         </section>
 
         <section id="view-history" class="view">

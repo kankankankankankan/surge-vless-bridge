@@ -34,9 +34,12 @@ Existing configurations continue to use External mode. Native mode can convert s
 The schedule is installed as a per-user macOS LaunchAgent. After it is enabled, the desktop window does not
 need to remain open for scheduled syncs to run.
 
-Node Diagnostics tests TCP/HTTP and UDP across all three runtimes, with integer millisecond timing.
-Native mode uses Surge's CLI and reports UDP as untested when an older command set lacks support.
-External/Mihomo probe their local SOCKS5 listeners and require UDP relay to be enabled.
+Scheduled node quality checks can probe availability and measure bounded downloads for selected subscriptions.
+After preview and approval, policies with repeated failures or low speeds leave the Bridge candidate group and
+rejoin after recovery. A custom HTTPS speed-test Worker is optional.
+
+Node Diagnostics measures HTTP latency, download speed and UDP in one action across all three runtimes.
+Lock a node to keep it in the Bridge candidate group, and unlock it to resume automatic filtering.
 
 Policy Groups provides membership selection; previews show changes before sync. History & Recovery
 collects logs, backups and maintenance actions, with a redacted diagnostic summary that excludes source
@@ -70,6 +73,8 @@ Native mode converts VLESS, SS, VMess, Trojan, AnyTLS, Hysteria2 (`hy2://` inclu
 
 External and Mihomo continue to import VLESS only and report other protocols as not imported. This release does not add general V2Ray/Xray `outbounds` JSON import. QUIC is a transport; Hysteria2 and TUIC retain their own policy types.
 
+In Sources & Nodes, Surge native subscriptions offer protocol checkboxes, last-fetched discovery counts, and Only VLESS / All Protocols shortcuts. Save and preview before syncing. Unselected protocols bypass parameter validation and import. Existing subscriptions retain all supported protocols. CLI users can set a `protocols` array in each `subscriptionOptions` entry; see the [desktop guide](./docs/desktop-app.zh-CN.md) for cache coverage and runtime boundaries.
+
 References: [AnyTLS](https://manual.nssurge.com/policies/anytls.html), [Shadowsocks](https://manual.nssurge.com/policies/shadowsocks.html), [VMess](https://manual.nssurge.com/policies/vmess.html), [Hysteria2](https://manual.nssurge.com/policies/hysteria2.html), [TUIC](https://manual.nssurge.com/policies/tuic.html).
 
 Example Reality + Vision output:
@@ -82,7 +87,7 @@ Example = vless, node.example.com, 443, username=00000000-0000-4000-8000-0000000
 This is a syntax example. Replace the domains, user ID, public key and short ID with your own node values.
 
 - TLS and Reality policies explicitly emit `tls=true`; plaintext policies omit it. Reality also implies TLS.
-- Surge Reality always uses Chrome's ClientHello. Share-link `fp` and Clash `client-fingerprint` values are not preserved.
+- Surge Mac 6.13+ maps share-link `fp` and Clash `client-fingerprint` to Surge's supported TLS fingerprints. It also accepts static ECH configurations and Reality's `pqv` verification key. See [native parameters](./docs/native-parameters.zh-CN.md).
 - Reality verifies the server through its own handshake; `skip-cert-verify` does not apply to that verification.
 - Native VLESS includes XUDP and needs no extra `udp-relay=true` parameter.
 - XHTTP `extra` maps documented client padding, upload, header and XMUX options. Separate download settings and unknown or unmapped fields produce explicit errors.

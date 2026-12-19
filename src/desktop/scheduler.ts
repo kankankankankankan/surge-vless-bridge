@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: User timing settings, executable paths and task identity.
+ * [OUTPUT]: LaunchAgent definitions and registration for sync and quality runs.
+ * [POS]: Desktop scheduler shared by independent background tasks.
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 import { execFile } from 'node:child_process';
 import { mkdir, rename, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -9,6 +15,9 @@ import type { ScheduleSettings } from './types';
 const execFileAsync = promisify(execFile);
 
 export const LAUNCH_AGENT_LABEL = 'com.chen86860.surge-vless-bridge.sync';
+export const QUALITY_AGENT_LABEL = 'com.chen86860.surge-vless-bridge.quality';
+type ScheduledTask = 'sync' | 'quality';
+const agentLabel = (task?: ScheduledTask) => task === 'quality' ? QUALITY_AGENT_LABEL : LAUNCH_AGENT_LABEL;
 
 export const DEFAULT_SCHEDULE: ScheduleSettings = {
   enabled: false,
@@ -51,12 +60,14 @@ export const renderLaunchAgentPlist = ({
   scheduledEntryPath,
   configPath,
   logPath,
+  task,
 }: {
   schedule: ScheduleSettings;
   executablePath: string;
   scheduledEntryPath: string;
   configPath: string;
   logPath: string;
+  task?: ScheduledTask;
 }) => {
   const normalized = validateSchedule(schedule);
   const trigger =
@@ -69,13 +80,13 @@ export const renderLaunchAgentPlist = ({
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>${LAUNCH_AGENT_LABEL}</string>
+  <string>${agentLabel(task)}</string>
   <key>ProgramArguments</key>
   <array>
     <string>${escapeXml(executablePath)}</string>
     <string>${escapeXml(scheduledEntryPath)}</string>
     <string>--config</string>
-    <string>${escapeXml(configPath)}</string>
+    <string>${escapeXml(configPath)}</string>${task === 'quality' ? '\n    <string>--quality</string>' : ''}
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -107,6 +118,7 @@ export class LaunchAgentScheduler {
       configPath: string;
       executablePath: string;
       scheduledEntryPath: string;
+      task?: ScheduledTask;
     },
   ) {}
 
@@ -153,15 +165,17 @@ export class LaunchAgentScheduler {
         scheduledEntryPath: this.paths.scheduledEntryPath,
         configPath: this.paths.configPath,
         logPath: this.paths.logPath,
+        task: this.paths.task,
       }),
     );
     await rename(temporaryPath, this.paths.launchAgentPath);
 
     const domain = `gui/${process.getuid?.() ?? 0}`;
-    await execFileAsync('launchctl', ['bootout', `${domain}/${LAUNCH_AGENT_LABEL}`]).catch(() => undefined);
+    const label = agentLabel(this.paths.task);
+    await execFileAsync('launchctl', ['bootout', `${domain}/${label}`]).catch(() => undefined);
     try {
       await execFileAsync('launchctl', ['bootstrap', domain, this.paths.launchAgentPath]);
-      await execFileAsync('launchctl', ['enable', `${domain}/${LAUNCH_AGENT_LABEL}`]);
+      await execFileAsync('launchctl', ['enable', `${domain}/${label}`]);
       await writeTextFile(this.paths.metadataPath, `${JSON.stringify(schedule, null, 2)}\n`);
     } catch (error) {
       await rm(this.paths.launchAgentPath, { force: true });
@@ -173,7 +187,7 @@ export class LaunchAgentScheduler {
   async disable() {
     const domain = `gui/${process.getuid?.() ?? 0}`;
     if (process.platform === 'darwin') {
-      await execFileAsync('launchctl', ['bootout', `${domain}/${LAUNCH_AGENT_LABEL}`]).catch(() => undefined);
+      await execFileAsync('launchctl', ['bootout', `${domain}/${agentLabel(this.paths.task)}`]).catch(() => undefined);
     }
 
     await rm(this.paths.launchAgentPath, { force: true });
